@@ -61,6 +61,12 @@ class mywindow(QMainWindow, Ui_server_ui):
         self.action_process_is_running = False
         self.car_mode = 1
         self.rotation_flag = False
+        # Safety (pi-tv-hub): stop the motors when the command client goes away, and, for a client that asks with
+        # CMD_WATCHDOG#<ms>, when no drive command has arrived for that long (it sends them continuously).
+        self.watchdog_s = 0.0
+        self.last_drive = 0.0
+        self.driving = False
+        self.client_was_connected = False
         self.send_sonic_data_time = time.time()
         self.send_light_data_time = time.time()
         self.send_line_data_time = time.time()
@@ -142,8 +148,27 @@ class mywindow(QMainWindow, Ui_server_ui):
                     self.cmd_thread.join(close_time)
                     self.cmd_thread = None
 
+    def safe_stop(self, why):
+        if self.driving:
+            print("Safety stop: " + why)
+        self.driving = False
+        try:
+            self.car.motor.set_motor_model(0, 0, 0, 0)
+        except Exception as e:
+            print(e)
+
+    def check_safety(self):
+        connected = self.tcp_server.is_command_server_connected()
+        if self.client_was_connected and not connected:
+            self.safe_stop("command client disconnected")
+            self.watchdog_s = 0.0
+        self.client_was_connected = connected
+        if self.driving and self.watchdog_s and time.time() - self.last_drive > self.watchdog_s:
+            self.safe_stop("no drive command for {:.0f} ms".format(self.watchdog_s * 1000))
+
     def threading_cmd_receive(self):
         while self.cmd_thread_is_running:
+            self.check_safety()
             cmd_queue = self.tcp_server.read_data_from_command_server()
             if cmd_queue.qsize() > 0:
                 client_address, all_message = cmd_queue.get()
@@ -158,6 +183,15 @@ class mywindow(QMainWindow, Ui_server_ui):
                 self.cmd_parse.clear_parameters()
                 self.cmd_parse.parse(msg)
                 print("{}".format(self.cmd_parse.input_string))
+                if self.cmd_parse.command_string == "CMD_WATCHDOG":
+                    ms = self.cmd_parse.int_parameter[0] if self.cmd_parse.int_parameter else 0
+                    self.watchdog_s = max(0, min(ms, 5000)) / 1000.0
+                    print("Watchdog: {} ms".format(ms))
+                    continue
+                if self.cmd_parse.command_string in (self.command.CMD_MOTOR, self.command.CMD_M_MOTOR,
+                                                     self.command.CMD_CAR_ROTATE):
+                    self.last_drive = time.time()
+                    self.driving = any(p != 0 for p in self.cmd_parse.int_parameter[:4])
                 if self.cmd_parse.command_string == self.command.CMD_LED:
                     self.queue_led.put(msg)
                 elif self.cmd_parse.command_string == self.command.CMD_LED_MOD:

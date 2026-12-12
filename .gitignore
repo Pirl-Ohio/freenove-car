@@ -1,0 +1,3 @@
+# Per-car settings (written by the setup step) and Python caches
+Code/Server/params.json
+__pycache__/

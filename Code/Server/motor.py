@@ -1,5 +1,12 @@
+import os
 import time
 from pca9685 import PCA9685
+
+# Speed cap (pi-tv-hub): FREENOVE_SPEED_LIMIT = 0..1 of full duty, set by the service; unset = 1 (no change).
+try:
+    SPEED_LIMIT = min(1.0, max(0.0, float(os.environ.get("FREENOVE_SPEED_LIMIT", "1"))))
+except ValueError:
+    SPEED_LIMIT = 1.0
 
 class Ordinary_Car:
     def __init__(self):
@@ -65,6 +72,7 @@ class Ordinary_Car:
             self.pwm.set_motor_pwm(5,4095)
     def set_motor_model(self, duty1, duty2, duty3, duty4):
         duty1,duty2,duty3,duty4=self.duty_range(duty1,duty2,duty3,duty4)
+        duty1,duty2,duty3,duty4=[int(d * SPEED_LIMIT) for d in (duty1,duty2,duty3,duty4)]
         self.left_upper_wheel(duty1)
         self.left_lower_wheel(duty2)
         self.right_upper_wheel(duty3)
