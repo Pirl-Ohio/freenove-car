@@ -558,6 +558,11 @@ class Driver:
             {"key": "guide", "label": "Guide style", "value": "your lines" if self.hud_page() == "lines" else "measured",
              "desc": "Your lines: placed by hand over tape (recommended). Measured: worked out from the car's "
                      "measurements and the head's angle. D-pad left / right changes it."},
+            {"key": "stab", "label": "Image stabilisation", "value": "on" if self.hud.get("stab") else "off",
+             "desc": "On: the hub takes the head's shake out of the picture (it zooms in a little, about 7 %, so the "
+                     "edges don't show, and follows the head when you move it on purpose). Costs the hub a few "
+                     "milliseconds per frame. Off: the picture exactly as the camera sees it. "
+                     "D-pad left / right changes it."},
             {"key": "low_min", "label": "Low power after", "value": self.minutes(self.power.get("low_min", 5)),
              "desc": "With no button or stick used for this long, the car saves its battery: parked, head released, "
                      "video at 360p and 2 frames a second. Any button or stick wakes it. D-pad left / right changes it."},
@@ -601,6 +606,9 @@ class Driver:
             elif key == "guide":
                 self.hud["guide"] = "measured" if self.hud_page() == "lines" else "lines"
                 save_json(HUD_FILE, self.hud)
+            elif key == "stab":
+                self.hud["stab"] = not self.hud.get("stab")
+                save_json(HUD_FILE, self.hud)
             elif key in ("low_min", "off_min"):
                 choices = LOW_CHOICES if key == "low_min" else OFF_CHOICES
                 cur = self.power.get(key, choices[1])
@@ -619,7 +627,7 @@ class Driver:
             self.centre_camera()
         elif key == "calib":
             self.combo_wait = True               # the panel asks for L1 + R1
-        elif key in ("calib_on", "hud", "guide", "low_min", "off_min"):
+        elif key in ("calib_on", "hud", "guide", "stab", "low_min", "off_min"):
             self.menu_key(src, HAT_RIGHT)
         elif key == "lock":
             self.menu_key(src, HAT_RIGHT)
@@ -795,7 +803,7 @@ class Driver:
               "power": {"low": self.low_power, "off_in": self.off_in(time.monotonic()),
                         "low_min": self.power.get("low_min", 5), "off_min": self.power.get("off_min", 60)},
               "calib": bool(self.calib.get("on") and "pan" in self.calib), "calib_set": "pan" in self.calib,
-              "gear": self.gear + 1, "gears": len(GEARS), "parked": self.parked,
+              "gear": self.gear + 1, "gears": len(GEARS), "parked": self.parked, "stab": bool(self.hud.get("stab")),
               "driver": self.driving_source().name if self.sock else None,
               "hud": {"setup": self.hud_setup, "guide": self.hud_page(), "visible": self.hud_visible,
                       "sel": (HUD_HANDLES if self.hud_page() == "lines" else HUD_ITEMS)[
