@@ -1,0 +1,17 @@
+[Unit]
+Description=Freenove car server (commands :5000, video :8000)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Root: on this board the LEDs use rpi_ws281x over PWM/DMA (/dev/mem), as in Freenove's own "sudo python main.py".
+# Optional speed cap for every client: add FREENOVE_SPEED_LIMIT=0..1 to Environment (pad_drive makes up for it).
+# FREENOVE_STREAM_SIZE: the camera stream (hardware JPEG; Freenove's default is 400x300).
+WorkingDirectory=/home/pitvhub/freenove-car/Code/Server
+Environment=QT_QPA_PLATFORM=offscreen PYTHONUNBUFFERED=1 FREENOVE_STREAM_SIZE=1920x1080
+ExecStart=/opt/freenove-venv/bin/python main.py -t
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

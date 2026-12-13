@@ -1,0 +1,15 @@
+[Unit]
+Description=Freenove car: drive with the Bluetooth gamepad (pad_drive.py)
+After=freenove-car.service bluetooth.service
+Wants=freenove-car.service
+
+[Service]
+User=pitvhub
+# Reads the pad from /dev/input (input group); talks to the server on :5000 with its watchdog on.
+ExecStart=/usr/bin/python3 /home/pitvhub/freenove-car/Code/Pad/pad_drive.py
+Environment=PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
