@@ -2,9 +2,9 @@
 """pad_drive: drive the car with a Bluetooth gamepad paired to the car's own Pi (pi-tv-hub).
 
 Video-game layout for mecanum wheels:
-  left stick   forward / back and strafe left / right
-  LT / RT      rotate left / right, analog (a light squeeze turns slowly)
-  right stick  camera pan / tilt at a rate (it stays where you leave it); Y or R3 re-centres it
+  left stick   forward / back and strafe left / right            (twin-stick game layout)
+  right stick  left / right turns the car (analog); up / down tilts the camera
+  LT / RT      pan the head left / right, analog (it stays where you leave it); Y or R3 re-centres it
   LB / RB      gear down / up (40 / 70 / 100 % of the server's capped speed)
   A            horn (while held)
   Start        drive     Select  park (motors locked)
@@ -374,14 +374,15 @@ class Driver:
     def tick(self, dt: float) -> None:
         a = self.driving_source().axes
         rx, ry = stick(a[ABS_RX]), stick(a[ABS_RY])
-        self.pan = max(PAN_RANGE[0], min(PAN_RANGE[1], self.pan + (rx if INVERT_PAN else -rx) * CAM_RATE * dt))
+        look = trigger(a[ABS_RT]) - trigger(a[ABS_LT])     # triggers pan the head (right = R2)
+        self.pan = max(PAN_RANGE[0], min(PAN_RANGE[1], self.pan + (look if INVERT_PAN else -look) * CAM_RATE * dt))
         self.tilt = max(TILT_RANGE[0], min(TILT_RANGE[1], self.tilt + (ry if INVERT_TILT else -ry) * CAM_RATE * dt))
         self.update_camera()
         if self.parked:
             duties = (0, 0, 0, 0)
         else:
             fwd, strafe = drive_stick(a[ABS_LX], a[ABS_LY])
-            turn = curve(trigger(a[ABS_RT]) - trigger(a[ABS_LT]))
+            turn = curve(rx)                                # right stick left / right turns the car
             duties = mix(fwd, strafe, turn, GEARS[self.gear], self.factor)
         self.send("CMD_MOTOR#%d#%d#%d#%d" % duties)
 

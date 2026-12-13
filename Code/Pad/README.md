@@ -6,8 +6,9 @@ mode, which shows up as "Xbox Wireless Controller"; pair it while it's off the c
 | Control | Does |
 |---|---|
 | Left stick | forward / back and strafe (mecanum); the direction is exactly where it points |
-| LT / RT | rotate left / right, analog |
-| Right stick | camera pan / tilt at a rate |
+| Right stick left / right | turn the car, analog |
+| Right stick up / down | tilt the camera |
+| LT / RT | pan the head left / right, analog |
 | Y (DS4: Triangle) or R3 | head straight ahead |
 | LB / RB | gear down / up (40 / 70 / 100 % of what the server allows) |
 | A | horn |
