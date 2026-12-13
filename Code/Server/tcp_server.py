@@ -51,6 +51,13 @@ class TCPServer:
                     # Accept a new connection if the maximum number of clients is not reached
                     client_socket, client_address = s.accept()
                     client_socket.setblocking(0)
+                    # pi-tv-hub: low latency. No Nagle delay, and a small send buffer so frames can't pile up unseen
+                    # in the kernel (the video loop skips frames instead, see main.py).
+                    try:
+                        client_socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        client_socket.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 256 * 1024)
+                    except OSError:
+                        pass
                     self.client_sockets[client_socket] = client_address
                     self.active_connections += 1
                     print(f"New connection from {client_address}, {self.active_connections} active connections.")

@@ -23,8 +23,7 @@ from threading import Thread
 SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
 # pi-tv-hub: adaptive video (threading_video_send)
 VIDEO_LADDER = [(1920, 1080), (1280, 720), (960, 540), (640, 360)]
-VIDEO_BAD_FRAMES = 2.5      # frames' worth queued: the link is falling behind
-VIDEO_SKIP_FRAMES = 6       # this far behind: skip frames instead of adding delay
+VIDEO_SKIP_FRAMES = 1.2     # more than about a frame still queued: skip this one (latency over smoothness)
 VIDEO_DOWN_S = 1.5          # falling behind this long: one size down
 VIDEO_UP_S = 15.0           # a clear queue this long: one size up
 
@@ -414,21 +413,21 @@ class mywindow(QMainWindow, Ui_server_ui):
                     frame = self.camera.get_frame()
                     lenFrame = len(frame)
                     backlog = self.tcp_server.video_backlog()
-                    if backlog > VIDEO_SKIP_FRAMES * lenFrame:
-                        continue                           # way behind: skip this frame, send a newer one
-                    lengthBin = struct.pack('<I', lenFrame)
-                    try:
-                        self.tcp_server.send_data_to_video_client(lengthBin)
-                        self.tcp_server.send_data_to_video_client(frame)
-                    except:
-                        break
                     now, queued = time.time(), backlog / max(lenFrame, 1)
-                    if queued > VIDEO_BAD_FRAMES:
+                    skip = queued > VIDEO_SKIP_FRAMES       # still sending the last one: drop this frame
+                    if skip:                               # skipping = the link is behind
                         bad_since, good_since = bad_since or now, None
                     elif queued < 0.5:
-                        bad_since, good_since = None, good_since or now
-                    else:
-                        bad_since = good_since = None
+                        good_since = good_since or now
+                        if bad_since and now - bad_since > 0.5:
+                            bad_since = None               # caught up again
+                    if not skip:
+                        lengthBin = struct.pack('<I', lenFrame)
+                        try:
+                            self.tcp_server.send_data_to_video_client(lengthBin)
+                            self.tcp_server.send_data_to_video_client(frame)
+                        except:
+                            break
                     step = 0
                     if bad_since and now - bad_since > VIDEO_DOWN_S and level < len(ladder) - 1:
                         step = 1
