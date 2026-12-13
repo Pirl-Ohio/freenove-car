@@ -5,6 +5,7 @@ Video-game layout for mecanum wheels:
   left stick   forward / back and strafe left / right            (twin-stick game layout)
   right stick  left / right turns the car (analog); up / down tilts the camera
   LT / RT      pan the head left / right, analog (it stays where you leave it); Y or R3 re-centres it
+  B            the hub's on-screen HUD on / off; D-pad up: the controls on screen
   LB / RB      gear down / up (40 / 70 / 100 % of the server's capped speed)
   A            horn (while held)
   Start        drive     Select  park (motors locked)
@@ -350,6 +351,7 @@ class Driver:
         # Head: locks, the help overlay, and a "practical centre" set by holding Y / Triangle (saved on the car).
         self.lock_pan = self.lock_tilt = False
         self.help = False
+        self.hud_visible = load_json(HUD_FILE).get("visible", True)
         self.calib = load_calib()
         self.hud = load_json(HUD_FILE)
         self.hud_setup, self.hud_sel = False, 0
@@ -467,6 +469,13 @@ class Driver:
                 return
             if code in (BTN_LB, BTN_RB, BTN_Y, BTN_R3, BTN_L3, HAT_DOWN):
                 return                           # no gear / head changes while setting up
+        if code == BTN_B:                        # B (Circle on the DS4): the whole HUD on / off
+            self.hud_visible = not self.hud_visible
+            self.hud["visible"] = self.hud_visible
+            save_json(HUD_FILE, self.hud)
+            if not self.hud_visible:
+                self.help = False
+            return
         if code == BTN_START and self.parked:
             self.parked = False
             log("driving (%s), gear %d" % (src.name, self.gear + 1))
@@ -604,7 +613,7 @@ class Driver:
               "calib": bool(self.calib.get("on") and "pan" in self.calib), "calib_set": "pan" in self.calib,
               "gear": self.gear + 1, "gears": len(GEARS), "parked": self.parked,
               "driver": self.driving_source().name if self.sock else None,
-              "hud": {"setup": self.hud_setup, "guide": self.hud_page(),
+              "hud": {"setup": self.hud_setup, "guide": self.hud_page(), "visible": self.hud_visible,
                       "sel": (HUD_HANDLES if self.hud_page() == "lines" else HUD_ITEMS)[
                           min(self.hud_sel, (len(HUD_HANDLES) if self.hud_page() == "lines" else len(HUD_ITEMS)) - 1)][0],
                       "items": [[k, l] for k, _, l in HUD_ITEMS], "handles": [list(h) for h in HUD_HANDLES],
