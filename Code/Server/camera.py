@@ -46,6 +46,7 @@ class Camera:
         
         # Configure video stream
         self.stream_size = stream_size  # Set the size of the video stream
+        self.base_size = stream_size    # pi-tv-hub: the top size (adaptive streaming steps down from it)
         self.stream_config = self.camera.create_video_configuration(main={"size": stream_size}, transform=self.transform)  # Create the video configuration
         self.streaming_output = StreamingOutput()  # Initialize the streaming output object
         self.streaming = False  # Initialize the streaming flag
@@ -64,14 +65,18 @@ class Camera:
             print(f"Error capturing image: {e}")         # Print error message if capturing fails
             return None                                  # Return None if capturing fails
 
-    def start_stream(self, filename: str = None) -> None:
-        """Start the video stream or recording."""
+    def top_size(self):
+        """pi-tv-hub: the largest size to stream: stream_size.txt if present, else the configured size."""
+        return size_override() or self.base_size
+
+    def start_stream(self, filename: str = None, size=None) -> None:
+        """Start the video stream or recording (pi-tv-hub: at `size`, else the top size)."""
         if not self.streaming:
             if self.camera.started:
                 self.camera.stop()                         # Stop the camera if it is currently running
-            
-            size = size_override()
-            if size and size != self.stream_size:        # pi-tv-hub: stream_size.txt changes the size per viewer
+
+            size = tuple(size) if size else self.top_size()
+            if size != self.stream_size:
                 self.stream_size = size
                 self.stream_config = self.camera.create_video_configuration(main={"size": size}, transform=self.transform)
                 print(f"Stream size: {size[0]}x{size[1]}")

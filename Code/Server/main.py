@@ -21,6 +21,12 @@ from Thread import stop_thread
 from threading import Thread
 
 SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
+# pi-tv-hub: adaptive video (threading_video_send)
+VIDEO_LADDER = [(1920, 1080), (1280, 720), (960, 540), (640, 360)]
+VIDEO_BAD_FRAMES = 2.5      # frames' worth queued: the link is falling behind
+VIDEO_SKIP_FRAMES = 6       # this far behind: skip frames instead of adding delay
+VIDEO_DOWN_S = 1.5          # falling behind this long: one size down
+VIDEO_UP_S = 15.0           # a clear queue this long: one size up
 
 
 def code_mtimes():
@@ -395,18 +401,45 @@ class mywindow(QMainWindow, Ui_server_ui):
                     self.video_thread = None
 
     def threading_video_send(self):
+        """pi-tv-hub: adaptive. When frames pile up in the send queue (the Wi-Fi can't keep up) it steps the size down
+        (1080p -> 720p -> 540p -> 360p) and skips frames rather than fall behind; after VIDEO_UP_S of a clear queue it
+        steps back up."""
         while self.video_thread_is_running:
             if self.tcp_server.is_video_server_connected():
-                self.camera.start_stream()
+                top = self.camera.top_size()
+                ladder = [top] + [sz for sz in VIDEO_LADDER if sz[0] < top[0]]
+                level, bad_since, good_since = 0, None, time.time()
+                self.camera.start_stream(size=ladder[0])
                 while self.tcp_server.is_video_server_connected():
                     frame = self.camera.get_frame()
                     lenFrame = len(frame)
+                    backlog = self.tcp_server.video_backlog()
+                    if backlog > VIDEO_SKIP_FRAMES * lenFrame:
+                        continue                           # way behind: skip this frame, send a newer one
                     lengthBin = struct.pack('<I', lenFrame)
                     try:
                         self.tcp_server.send_data_to_video_client(lengthBin)
                         self.tcp_server.send_data_to_video_client(frame)
                     except:
                         break
+                    now, queued = time.time(), backlog / max(lenFrame, 1)
+                    if queued > VIDEO_BAD_FRAMES:
+                        bad_since, good_since = bad_since or now, None
+                    elif queued < 0.5:
+                        bad_since, good_since = None, good_since or now
+                    else:
+                        bad_since = good_since = None
+                    step = 0
+                    if bad_since and now - bad_since > VIDEO_DOWN_S and level < len(ladder) - 1:
+                        step = 1
+                    elif good_since and now - good_since > VIDEO_UP_S and level > 0:
+                        step = -1
+                    if step:
+                        level += step
+                        print("Video: %s to %dx%d" % ("down" if step > 0 else "up", *ladder[level]))
+                        self.camera.stop_stream()
+                        self.camera.start_stream(size=ladder[level])
+                        bad_since, good_since = None, time.time()
                 self.camera.stop_stream()
             else:
                 time.sleep(0.1)

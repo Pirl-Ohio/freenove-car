@@ -1,3 +1,4 @@
+import termios
 import socket  # Import the socket module for network communication
 import fcntl   # Import the fcntl module for I/O control
 import struct  # Import the struct module for packing and unpacking data
@@ -93,6 +94,17 @@ class Server:
     def is_command_server_connected(self) -> bool:
         """Check if the command server has any active connections."""
         return self.command_server.active_connections > 0
+
+    def video_backlog(self) -> int:
+        """pi-tv-hub: bytes sent to the video client(s) but not yet delivered (the kernel's send queue). A growing
+        backlog means the Wi-Fi can't keep up."""
+        total = 0
+        for sock in list(self.video_server.client_sockets.keys()):
+            try:
+                total += struct.unpack("I", fcntl.ioctl(sock.fileno(), termios.TIOCOUTQ, struct.pack("I", 0)))[0]
+            except (OSError, ValueError):
+                pass
+        return total
 
     def is_video_server_connected(self) -> bool:
         """Check if the video server has any active connections."""
