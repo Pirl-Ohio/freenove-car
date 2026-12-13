@@ -80,6 +80,11 @@ CALIB_FILE = os.path.expanduser("~/.config/freenove/head.json")
 # HUD setup (the hub's Robot Car overlay): D-pad left enters / leaves it (parked only), D-pad up / down chooses, LB / RB
 # adjust (held: repeats). Saved on the car; the hub draws the guides from these.
 HUD_FILE = os.path.expanduser("~/.config/freenove/hud.json")
+# Low power after LOW minutes without pad input, switch off after OFF minutes (0 = never). Set in the full menu; the
+# server reads the same file for its own fallback (switch off when nothing at all is connected).
+POWER_FILE = os.path.expanduser("~/.config/freenove/power.json")
+LOW_CHOICES = [2, 5, 10, 15, 30, 0]
+OFF_CHOICES = [15, 30, 60, 120, 0]
 # "Your lines": guide lines placed by hand on the screen over tape on the floor (positions 0..1 across / down the
 # picture, with the head centred). The left stick moves the selected handle.
 HUD_HANDLES = [("lf", "left line, far end"), ("ln", "left line, near end"), ("rf", "right line, far end"),
@@ -353,6 +358,10 @@ class Driver:
         self.menu: str | None = None            # None / "quick" (the card) / "full" (the full-screen menu)
         self.menu_sel, self.menu_page, self.combo_wait = 0, None, False
         self.calib_mode, self.calib_prev = False, None
+        self.power = {"low_min": 5, "off_min": 60}
+        self.power.update(load_json(POWER_FILE))
+        self.low_power, self.off_sent = False, False
+        self.last_input = time.monotonic()
         self.hud_visible = load_json(HUD_FILE).get("visible", True)
         self.calib = load_calib()
         self.hud = load_json(HUD_FILE)
@@ -381,6 +390,7 @@ class Driver:
         self.sock.settimeout(None)
         self.send("CMD_WATCHDOG#%d" % WATCHDOG_MS)
         self.parked, self.horn = True, set()
+        self.last_input, self.low_power, self.off_sent = time.monotonic(), False, False
         self.centre_camera()
         log("connected to the car; parked (Start / Options to drive)")
 
@@ -431,6 +441,11 @@ class Driver:
                 self.send("CMD_BUZZER#%d" % (1 if self.horn else 0))
         if code in (BTN_LB, BTN_RB) and not down and self.hud_rep and self.hud_rep[0] == code:
             self.hud_rep = None
+        if down:
+            self.last_input = time.monotonic()
+            if self.low_power:                   # any button wakes the car (and does nothing else)
+                self.wake()
+                return
         if not down:
             return
         if self.calib_mode:
@@ -479,6 +494,33 @@ class Driver:
             self.lock_tilt = False if not self.lock_pan else self.lock_tilt
             log("head pan", "locked" if self.lock_pan else "unlocked")
 
+    # --- low power and switching off
+    def wake(self) -> None:
+        self.low_power = False
+        self.send("CMD_LOWPOWER#0")
+        self.update_camera(force=True)           # the servos hold the head again
+        log("awake")
+
+    def check_power(self, now: float, axes: dict) -> None:
+        if active_input(axes):
+            self.last_input = now
+            if self.low_power:
+                self.wake()
+        idle = now - self.last_input
+        low, off = float(self.power.get("low_min", 5)), float(self.power.get("off_min", 60))
+        if not self.low_power and low > 0 and idle >= low * 60 and not (self.calib_mode or self.hud_setup):
+            self.low_power, self.parked, self.menu = True, True, None
+            self.send("CMD_LOWPOWER#1")
+            log("low power (no input for %g min)" % low)
+        if off > 0 and idle >= off * 60 and not self.off_sent:
+            self.off_sent = True
+            log("switching the car off (no input for %g min)" % off)
+            self.send("CMD_SHUTDOWN")
+
+    def off_in(self, now: float) -> float | None:
+        off = float(self.power.get("off_min", 60))
+        return None if off <= 0 else max(0.0, off * 60 - (now - self.last_input))
+
     def set_hud_visible(self, on: bool) -> None:
         self.hud_visible = on
         self.hud["visible"] = on
@@ -516,9 +558,20 @@ class Driver:
             {"key": "guide", "label": "Guide style", "value": "your lines" if self.hud_page() == "lines" else "measured",
              "desc": "Your lines: placed by hand over tape (recommended). Measured: worked out from the car's "
                      "measurements and the head's angle. D-pad left / right changes it."},
+            {"key": "low_min", "label": "Low power after", "value": self.minutes(self.power.get("low_min", 5)),
+             "desc": "With no button or stick used for this long, the car saves its battery: parked, head released, "
+                     "video at 360p and 2 frames a second. Any button or stick wakes it. D-pad left / right changes it."},
+            {"key": "off_min", "label": "Switch off after", "value": self.minutes(self.power.get("off_min", 60)),
+             "desc": "With no button or stick used for this long, the car switches itself off (the screen warns "
+                     "first). To turn it on again, switch the car off and on with its power switch. It also switches "
+                     "off after this long when no pad and no screen is connected at all. D-pad left / right changes it."},
             {"key": "controls", "label": "All controls", "value": "",
              "desc": "A full-screen list of every button, for both pads."},
         ]
+
+    @staticmethod
+    def minutes(v) -> str:
+        return "never" if not v else "%g min" % float(v)
 
     def menu_key(self, src: Source, code: int) -> None:
         items = self.menu_items()
@@ -548,6 +601,12 @@ class Driver:
             elif key == "guide":
                 self.hud["guide"] = "measured" if self.hud_page() == "lines" else "lines"
                 save_json(HUD_FILE, self.hud)
+            elif key in ("low_min", "off_min"):
+                choices = LOW_CHOICES if key == "low_min" else OFF_CHOICES
+                cur = self.power.get(key, choices[1])
+                i = choices.index(cur) if cur in choices else 1
+                self.power[key] = choices[(i + step) % len(choices)]
+                save_json(POWER_FILE, self.power)
             return
         if key == "calib" and code in (BTN_LB, BTN_RB):
             other = BTN_RB if code == BTN_LB else BTN_LB
@@ -560,7 +619,7 @@ class Driver:
             self.centre_camera()
         elif key == "calib":
             self.combo_wait = True               # the panel asks for L1 + R1
-        elif key in ("calib_on", "hud", "guide"):
+        elif key in ("calib_on", "hud", "guide", "low_min", "off_min"):
             self.menu_key(src, HAT_RIGHT)
         elif key == "lock":
             self.menu_key(src, HAT_RIGHT)
@@ -642,7 +701,9 @@ class Driver:
             self.pan = max(PAN_RANGE[0], min(PAN_RANGE[1], self.pan + (look if INVERT_PAN else -look) * CAM_RATE * dt))
         if not self.lock_tilt:
             self.tilt = max(TILT_RANGE[0], min(TILT_RANGE[1], self.tilt + (ry if INVERT_TILT else -ry) * CAM_RATE * dt))
-        self.update_camera()
+        if not self.low_power:
+            self.update_camera()                 # (in low power the head's servos are released)
+        self.check_power(now, a)
         if self.hud_setup and self.hud_page() == "lines":
             hx, hy = stick(a[ABS_LX]), stick(a[ABS_LY])
             if hx or hy:                         # the left stick moves the selected handle (curved: fine when light)
@@ -656,7 +717,7 @@ class Driver:
             self.hud_adjust(1 if self.hud_rep[0] == BTN_RB else -1)
             self.hud_rep = (self.hud_rep[0], now + 0.12)
         self.poll_sensors(now)
-        if self.parked or self.hud_setup or self.calib_mode or self.menu == "full":
+        if self.parked or self.hud_setup or self.calib_mode or self.menu == "full" or self.low_power:
             duties = (0, 0, 0, 0)
         else:
             fwd, strafe = drive_stick(a[ABS_LX], a[ABS_LY])
@@ -731,6 +792,8 @@ class Driver:
               "menu": None if self.menu != "full" else {"sel": self.menu_sel, "page": self.menu_page,
                                                          "combo_wait": self.combo_wait, "items": self.menu_items()},
               "calib_mode": self.calib_mode,
+              "power": {"low": self.low_power, "off_in": self.off_in(time.monotonic()),
+                        "low_min": self.power.get("low_min", 5), "off_min": self.power.get("off_min", 60)},
               "calib": bool(self.calib.get("on") and "pan" in self.calib), "calib_set": "pan" in self.calib,
               "gear": self.gear + 1, "gears": len(GEARS), "parked": self.parked,
               "driver": self.driving_source().name if self.sock else None,

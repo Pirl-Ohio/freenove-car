@@ -21,6 +21,23 @@ from Thread import stop_thread
 from threading import Thread
 
 SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
+# pi-tv-hub: low power / switching off. pad_drive.py sends CMD_LOWPOWER#1/0 and CMD_SHUTDOWN after its idle times;
+# as a fallback the server switches the car off by itself when no client at all has been connected for "off_min".
+POWER_FILE = os.environ.get("FREENOVE_POWER_FILE", "/home/pitvhub/.config/freenove/power.json")
+GOVERNOR = "/sys/devices/system/cpu/cpufreq/policy0/scaling_governor"
+SERVO_CHANNELS = (8, 9)     # the head's pan / tilt servos on the PCA9685
+
+
+def power_settings():
+    try:
+        import json
+        with open(POWER_FILE) as f:
+            d = json.load(f)
+        return {"low_min": float(d.get("low_min", 5)), "off_min": float(d.get("off_min", 60))}
+    except (OSError, ValueError, TypeError):
+        return {"low_min": 5.0, "off_min": 60.0}
+
+
 # pi-tv-hub: adaptive video (threading_video_send)
 VIDEO_LADDER = [(1920, 1080), (1280, 720), (960, 540), (640, 360)]
 VIDEO_SKIP_FRAMES = 1.2     # more than about a frame still queued: skip this one (latency over smoothness)
@@ -96,6 +113,9 @@ class mywindow(QMainWindow, Ui_server_ui):
         self.last_drive = 0.0
         self.driving = False
         self.client_was_connected = False
+        self.low_power = False
+        self.no_client_since = time.time()
+        self.next_power_check = 0.0
         self.code_at_start = code_mtimes()
         self.next_code_check = time.time() + 10
         self.send_sonic_data_time = time.time()
@@ -206,6 +226,50 @@ class mywindow(QMainWindow, Ui_server_ui):
                 pass
             os._exit(75)
 
+    def set_low_power(self, on):
+        """pi-tv-hub: low power: motors off, head centred then its servos released, the CPU's power-saving speed
+        setting, and the video at 360p, 2 frames a second (threading_video_send). Off: back to normal."""
+        if on == self.low_power:
+            return
+        self.low_power = on
+        print("Low power:", "on" if on else "off")
+        try:
+            self.car.motor.set_motor_model(0, 0, 0, 0)
+            if on:
+                self.car.servo.set_servo_pwm('0', 90)
+                self.car.servo.set_servo_pwm('1', 90)
+                time.sleep(0.4)
+                for ch in SERVO_CHANNELS:
+                    self.car.servo.pwm_servo.set_pwm(ch, 0, 0)      # no pulses: the servos stop holding
+        except Exception as e:
+            print(f"Low power: {e}")
+        try:
+            with open(GOVERNOR, "w") as f:
+                f.write("powersave" if on else "ondemand")
+        except OSError as e:
+            print(f"Low power (CPU): {e}")
+
+    def shut_down(self, why):
+        print("Switching off:", why)
+        try:
+            self.car.motor.set_motor_model(0, 0, 0, 0)
+        except Exception:
+            pass
+        os.system("systemctl poweroff")
+
+    def check_idle_off(self):
+        """pi-tv-hub: nobody connected (no pad, no viewer) for the whole off time: switch off."""
+        now = time.time()
+        if self.tcp_server.is_command_server_connected() or self.tcp_server.is_video_server_connected():
+            self.no_client_since = now
+            return
+        if now < self.next_power_check:
+            return
+        self.next_power_check = now + 30
+        off_min = power_settings()["off_min"]
+        if off_min > 0 and now - self.no_client_since > off_min * 60:
+            self.shut_down("no pad or viewer for %d min" % off_min)
+
     def check_safety(self):
         connected = self.tcp_server.is_command_server_connected()
         if self.client_was_connected and not connected:
@@ -222,6 +286,7 @@ class mywindow(QMainWindow, Ui_server_ui):
             try:
                 self.check_safety()
                 self.check_update()
+                self.check_idle_off()
             except Exception as e:
                 print(f"Safety check: {e}")
             time.sleep(0.02)
@@ -243,6 +308,12 @@ class mywindow(QMainWindow, Ui_server_ui):
                 self.cmd_parse.clear_parameters()
                 self.cmd_parse.parse(msg)
                 print("{}".format(self.cmd_parse.input_string))
+                if self.cmd_parse.command_string == "CMD_LOWPOWER":
+                    self.set_low_power(bool(self.cmd_parse.int_parameter and self.cmd_parse.int_parameter[0]))
+                    continue
+                if self.cmd_parse.command_string == "CMD_SHUTDOWN":
+                    self.shut_down("asked by the pad driver (idle)")
+                    continue
                 if self.cmd_parse.command_string == "CMD_WATCHDOG":
                     ms = self.cmd_parse.int_parameter[0] if self.cmd_parse.int_parameter else 0
                     self.watchdog_s = max(0, min(ms, 5000)) / 1000.0
@@ -408,9 +479,21 @@ class mywindow(QMainWindow, Ui_server_ui):
                 top = self.camera.top_size()
                 ladder = [top] + [sz for sz in VIDEO_LADDER if sz[0] < top[0]]
                 level, bad_since, good_since = 0, None, time.time()
+                lp_was, last_sent = False, 0.0
                 self.camera.start_stream(size=ladder[0])
                 while self.tcp_server.is_video_server_connected():
+                    if self.low_power and level != len(ladder) - 1:     # low power: smallest size
+                        level = len(ladder) - 1
+                        self.camera.stop_stream()
+                        self.camera.start_stream(size=ladder[level])
+                    elif not self.low_power and lp_was:                 # awake: back to the top size
+                        level = 0
+                        self.camera.stop_stream()
+                        self.camera.start_stream(size=ladder[level])
+                    lp_was = self.low_power
                     frame = self.camera.get_frame()
+                    if self.low_power and time.time() - last_sent < 0.5:
+                        continue                                        # low power: 2 frames a second
                     lenFrame = len(frame)
                     backlog = self.tcp_server.video_backlog()
                     now, queued = time.time(), backlog / max(lenFrame, 1)
@@ -426,9 +509,12 @@ class mywindow(QMainWindow, Ui_server_ui):
                         try:
                             self.tcp_server.send_data_to_video_client(lengthBin)
                             self.tcp_server.send_data_to_video_client(frame)
+                            last_sent = time.time()
                         except:
                             break
                     step = 0
+                    if self.low_power:
+                        bad_since = good_since = None
                     if bad_since and now - bad_since > VIDEO_DOWN_S and level < len(ladder) - 1:
                         step = 1
                     elif good_since and now - good_since > VIDEO_UP_S and level > 0:
