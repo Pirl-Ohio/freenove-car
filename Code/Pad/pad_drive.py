@@ -4,7 +4,7 @@
 Video-game layout for mecanum wheels:
   left stick   forward / back and strafe left / right
   LT / RT      rotate left / right, analog (a light squeeze turns slowly)
-  right stick  camera pan / tilt at a rate (it stays where you leave it); R3 re-centres it
+  right stick  camera pan / tilt at a rate (it stays where you leave it); Y or R3 re-centres it
   LB / RB      gear down / up (40 / 70 / 100 % of the server's capped speed)
   A            horn (while held)
   Start        drive     Select  park (motors locked)
@@ -364,7 +364,7 @@ class Driver:
         elif code == BTN_LB:
             self.gear = max(0, self.gear - 1)
             log("gear", self.gear + 1)
-        elif code == BTN_R3:
+        elif code in (BTN_Y, BTN_R3):            # Y (Triangle on the hub's DS4) or R3: head straight ahead
             self.centre_camera()
 
     def driving_source(self) -> Source:

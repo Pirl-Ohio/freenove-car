@@ -7,7 +7,8 @@ mode, which shows up as "Xbox Wireless Controller"; pair it while it's off the c
 |---|---|
 | Left stick | forward / back and strafe (mecanum); the direction is exactly where it points |
 | LT / RT | rotate left / right, analog |
-| Right stick | camera pan / tilt at a rate; R3 re-centres |
+| Right stick | camera pan / tilt at a rate |
+| Y (DS4: Triangle) or R3 | head straight ahead |
 | LB / RB | gear down / up (40 / 70 / 100 % of what the server allows) |
 | A | horn |
 | Start / Select | drive / park (it starts parked when the pad connects) |
