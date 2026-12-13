@@ -7,7 +7,9 @@ Video-game layout for mecanum wheels:
   LT / RT      pan the head left / right, analog (it stays where you leave it); Y or R3 re-centres it
   B            the hub's on-screen HUD on / off
   D-pad up     the controls card; again: the full menu (head centre calibration, locks, HUD, guide lines)
-  LB / RB      gear down / up (40 / 70 / 100 % of the server's capped speed)
+  LB / RB      gear down / up (40 / 70 / 100 % of the server's capped speed), on release, if no combo was used
+  LB + X       record on / off on the hub (DS4: L1 + Square)
+  RB + D-pad left  the hub saves the last 2 minutes of video (DS4: R1 + D-pad left)
   A            horn (while held)
   Start        drive     Select  park (motors locked)
 It starts parked every time a pad connects.
@@ -362,6 +364,11 @@ class Driver:
         self.power.update(load_json(POWER_FILE))
         self.low_power, self.off_sent = False, False
         self.turning = False
+        # Button combos for the hub's video (LB + X: record, RB + D-pad left: save the last 2 minutes), passed in the
+        # status as counters that go up once per combo; `boot` tells the hub when they start over.
+        self.rec_seq = self.replay_seq = 0
+        self.boot = int(time.time())
+        self.bumpers: dict = {}                 # (source, LB / RB) -> a combo was used while it was held
         self.last_input = time.monotonic()
         self.hud_visible = load_json(HUD_FILE).get("visible", True)
         self.calib = load_calib()
@@ -433,6 +440,28 @@ class Driver:
         self.sent_cam = (p, t)
 
     # --- input
+    def combo(self, src: Source, bumper: int, kind: str) -> None:
+        """A video combo (driving layer / quick card): count it, tell the hub at once, and keep the bumper's release
+        from changing gear."""
+        if kind == "rec":
+            self.rec_seq += 1
+        else:
+            self.replay_seq += 1
+        self.bumpers[(src.name, bumper)] = True
+        self.next_status = 0.0
+        log("combo:", "record on / off" if kind == "rec" else "save the last 2 minutes")
+
+    def bumper_released(self, src: Source, code: int) -> None:
+        """LB / RB change gear when let go, if the press began in the driving layer and no combo was used."""
+        used = self.bumpers.pop((src.name, code), None)
+        if used is not False or self.calib_mode or self.hud_setup or self.menu == "full" or self.low_power:
+            return
+        if code == BTN_RB:
+            self.gear = min(len(GEARS) - 1, self.gear + 1)
+        else:
+            self.gear = max(0, self.gear - 1)
+        log("gear", self.gear + 1)
+
     def on_key(self, src: Source, code: int, down: bool) -> None:
         """Buttons, in layers: head-centre calibration > HUD setup > the full menu > the quick card > driving."""
         if code == BTN_A and not self.calib_mode and self.menu != "full":
@@ -448,6 +477,8 @@ class Driver:
                 self.wake()
                 return
         if not down:
+            if code in (BTN_LB, BTN_RB):
+                self.bumper_released(src, code)
             return
         if self.calib_mode:
             self.calib_key(code)
@@ -478,12 +509,18 @@ class Driver:
         elif code == BTN_SELECT and not self.parked:
             self.parked = True
             log("parked")
-        elif code == BTN_RB:
-            self.gear = min(len(GEARS) - 1, self.gear + 1)
-            log("gear", self.gear + 1)
-        elif code == BTN_LB:
-            self.gear = max(0, self.gear - 1)
-            log("gear", self.gear + 1)
+        elif code == BTN_LB:                     # gear down when let go (L1 + Square is a combo instead)
+            self.bumpers[(src.name, code)] = False
+            if BTN_X in src.held:
+                self.combo(src, BTN_LB, "rec")
+        elif code == BTN_RB:                     # gear up when let go (R1 + D-pad left is a combo instead)
+            self.bumpers[(src.name, code)] = False
+            if src.hat[0] < 0:
+                self.combo(src, BTN_RB, "replay")
+        elif code == BTN_X and (src.name, BTN_LB) in self.bumpers and BTN_LB in src.held:
+            self.combo(src, BTN_LB, "rec")       # LB + X (L1 + Square): record on / off on the hub
+        elif code == HAT_LEFT and (src.name, BTN_RB) in self.bumpers and BTN_RB in src.held:
+            self.combo(src, BTN_RB, "replay")    # RB + D-pad left (R1 + D-pad left): save the last 2 minutes
         elif code in (BTN_Y, BTN_R3):            # Y (Triangle) or R3: head to its centre
             self.centre_camera()
         elif code == BTN_L3:                     # L3: lock / unlock the whole head
@@ -818,6 +855,7 @@ class Driver:
               "calib": bool(self.calib.get("on") and "pan" in self.calib), "calib_set": "pan" in self.calib,
               "gear": self.gear + 1, "gears": len(GEARS), "parked": self.parked, "stab": bool(self.hud.get("stab")),
               "turning": self.turning,
+              "rec_seq": self.rec_seq, "replay_seq": self.replay_seq, "boot": self.boot,
               "driver": self.driving_source().name if self.sock else None,
               "hud": {"setup": self.hud_setup, "guide": self.hud_page(), "visible": self.hud_visible,
                       "sel": (HUD_HANDLES if self.hud_page() == "lines" else HUD_ITEMS)[
