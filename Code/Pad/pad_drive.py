@@ -489,6 +489,10 @@ class Driver:
             locked = self.lock_pan and self.lock_tilt
             self.lock_pan = self.lock_tilt = not locked
             log("head", "unlocked" if locked else "locked")
+        elif code == HAT_RIGHT:                  # D-pad right: image stabilisation on / off (the hub does it)
+            self.hud["stab"] = not self.hud.get("stab")
+            save_json(HUD_FILE, self.hud)
+            log("image stabilisation", "on" if self.hud["stab"] else "off")
         elif code == HAT_DOWN:                   # D-pad down: lock / unlock left-right only
             self.lock_pan = not self.lock_pan
             self.lock_tilt = False if not self.lock_pan else self.lock_tilt
@@ -562,7 +566,7 @@ class Driver:
              "desc": "On: the hub takes the head's shake out of the picture (it zooms in a little, about 7 %, so the "
                      "edges don't show, and follows the head when you move it on purpose). Costs the hub a few "
                      "milliseconds per frame. Off: the picture exactly as the camera sees it. "
-                     "D-pad left / right changes it."},
+                     "D-pad left / right changes it here; while driving, D-pad right switches it."},
             {"key": "low_min", "label": "Low power after", "value": self.minutes(self.power.get("low_min", 5)),
              "desc": "With no button or stick used for this long, the car saves its battery: parked, head released, "
                      "video at 360p and 2 frames a second. Any button or stick wakes it. D-pad left / right changes it."},
