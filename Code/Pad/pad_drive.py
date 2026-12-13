@@ -5,7 +5,8 @@ Video-game layout for mecanum wheels:
   left stick   forward / back and strafe left / right            (twin-stick game layout)
   right stick  left / right turns the car (analog); up / down tilts the camera
   LT / RT      pan the head left / right, analog (it stays where you leave it); Y or R3 re-centres it
-  B            the hub's on-screen HUD on / off; D-pad up: the controls on screen
+  B            the hub's on-screen HUD on / off
+  D-pad up     the controls card; again: the full menu (head centre calibration, locks, HUD, guide lines)
   LB / RB      gear down / up (40 / 70 / 100 % of the server's capped speed)
   A            horn (while held)
   Start        drive     Select  park (motors locked)
@@ -74,10 +75,8 @@ ABS_LX, ABS_LY, ABS_LT, ABS_RX, ABS_RY, ABS_RT = 0, 1, 2, 3, 4, 5
 ABS_HAT_X, ABS_HAT_Y = 16, 17
 # The D-pad, passed on as virtual buttons (pressed / released as the hat moves).
 HAT_UP, HAT_DOWN, HAT_LEFT, HAT_RIGHT = 900, 901, 902, 903
-STATUS_PORT = 5011          # this program's state, sent to the hub for the Robot Car overlay
+STATUS_PORT = int(os.environ.get("PAD_STATUS_PORT", "5011"))   # state for the hub's Robot Car overlay
 CALIB_FILE = os.path.expanduser("~/.config/freenove/head.json")
-SET_CENTRE_HOLD_S = 2.5     # hold Y / Triangle this long: the head's position becomes its centre
-TAP_S = 1.0                 # a Y / Triangle press shorter than this re-centres the head
 # HUD setup (the hub's Robot Car overlay): D-pad left enters / leaves it (parked only), D-pad up / down chooses, LB / RB
 # adjust (held: repeats). Saved on the car; the hub draws the guides from these.
 HUD_FILE = os.path.expanduser("~/.config/freenove/hud.json")
@@ -351,14 +350,15 @@ class Driver:
         # Head: locks, the help overlay, and a "practical centre" set by holding Y / Triangle (saved on the car).
         self.lock_pan = self.lock_tilt = False
         self.help = False
+        self.menu: str | None = None            # None / "quick" (the card) / "full" (the full-screen menu)
+        self.menu_sel, self.menu_page, self.combo_wait = 0, None, False
+        self.calib_mode, self.calib_prev = False, None
         self.hud_visible = load_json(HUD_FILE).get("visible", True)
         self.calib = load_calib()
         self.hud = load_json(HUD_FILE)
         self.hud_setup, self.hud_sel = False, 0
         self.pre_setup_locks = (False, False)
         self.hud_rep = None                     # (key code, next repeat time) while LB / RB is held in setup
-        self.y_down_at: float | None = None
-        self.y_done = False
         self.beep_off_at = 0.0
         # Sensors (polled from the server) and the status sent to the hub.
         self.battery: float | None = None
@@ -423,58 +423,38 @@ class Driver:
 
     # --- input
     def on_key(self, src: Source, code: int, down: bool) -> None:
-        if code == BTN_A:
+        """Buttons, in layers: head-centre calibration > HUD setup > the full menu > the quick card > driving."""
+        if code == BTN_A and not self.calib_mode and self.menu != "full":
             was = bool(self.horn)
             (self.horn.add if down else self.horn.discard)(src.name)
             if bool(self.horn) != was:
                 self.send("CMD_BUZZER#%d" % (1 if self.horn else 0))
-        if code == BTN_Y:                       # tap: re-centre; hold SET_CENTRE_HOLD_S: set the centre (tick)
-            if down:
-                self.y_down_at, self.y_done = time.monotonic(), False
-            else:
-                if self.y_down_at is not None and not self.y_done and time.monotonic() - self.y_down_at < TAP_S:
-                    self.centre_camera()
-                self.y_down_at = None
-            return
         if code in (BTN_LB, BTN_RB) and not down and self.hud_rep and self.hud_rep[0] == code:
             self.hud_rep = None
         if not down:
             return
-        if code == HAT_LEFT:                     # D-pad left: HUD setup on / off (parks the car, holds the head)
-            self.hud_setup = not self.hud_setup
-            if self.hud_setup:
-                self.parked, self.help = True, False
-                self.pre_setup_locks = (self.lock_pan, self.lock_tilt)
-                self.centre_camera()
-                self.lock_pan = self.lock_tilt = True
-                self.hud_sel = 0
-            else:
-                self.lock_pan, self.lock_tilt = self.pre_setup_locks
-            self.hud_rep = None
-            log("HUD setup", "on" if self.hud_setup else "off")
+        if self.calib_mode:
+            self.calib_key(code)
             return
-        if self.hud_setup:                       # in setup the D-pad, the left stick and LB / RB adjust the HUD
-            n = len(HUD_HANDLES) if self.hud_page() == "lines" else len(HUD_ITEMS)
-            if code in (HAT_UP, HAT_DOWN):
-                self.hud_sel = (self.hud_sel + (1 if code == HAT_DOWN else -1)) % n
+        if self.hud_setup:
+            self.setup_key(code)
+            return
+        if self.menu == "full":
+            self.menu_key(src, code)
+            return
+        if self.menu == "quick":
+            if code == HAT_UP:                   # the quick card -> the full menu (parks the car)
+                self.menu, self.menu_sel, self.combo_wait = "full", 0, False
+                self.parked = True
                 return
-            if code == BTN_START:                # Options / Start: your lines <-> measured
-                self.hud["guide"] = "measured" if self.hud_page() == "lines" else "lines"
-                self.hud_sel = 0
-                save_json(HUD_FILE, self.hud)
+            if code == BTN_B:                    # Circle closes the card
+                self.menu = None
                 return
-            if code in (BTN_LB, BTN_RB) and self.hud_page() == "measured":
-                self.hud_adjust(1 if code == BTN_RB else -1)
-                self.hud_rep = (code, time.monotonic() + 0.5)
-                return
-            if code in (BTN_LB, BTN_RB, BTN_Y, BTN_R3, BTN_L3, HAT_DOWN):
-                return                           # no gear / head changes while setting up
+        elif code == HAT_UP:                     # D-pad up: the quick card
+            self.menu = "quick"
+            return
         if code == BTN_B:                        # B (Circle on the DS4): the whole HUD on / off
-            self.hud_visible = not self.hud_visible
-            self.hud["visible"] = self.hud_visible
-            save_json(HUD_FILE, self.hud)
-            if not self.hud_visible:
-                self.help = False
+            self.set_hud_visible(not self.hud_visible)
             return
         if code == BTN_START and self.parked:
             self.parked = False
@@ -488,7 +468,7 @@ class Driver:
         elif code == BTN_LB:
             self.gear = max(0, self.gear - 1)
             log("gear", self.gear + 1)
-        elif code == BTN_R3:                     # R3: head straight ahead
+        elif code in (BTN_Y, BTN_R3):            # Y (Triangle) or R3: head to its centre
             self.centre_camera()
         elif code == BTN_L3:                     # L3: lock / unlock the whole head
             locked = self.lock_pan and self.lock_tilt
@@ -496,13 +476,154 @@ class Driver:
             log("head", "unlocked" if locked else "locked")
         elif code == HAT_DOWN:                   # D-pad down: lock / unlock left-right only
             self.lock_pan = not self.lock_pan
+            self.lock_tilt = False if not self.lock_pan else self.lock_tilt
             log("head pan", "locked" if self.lock_pan else "unlocked")
-        elif code == HAT_UP:                     # D-pad up: the controls on the TV
-            self.help = not self.help
-        elif code == HAT_RIGHT and "pan" in self.calib:   # D-pad right: calibrated centre on / off
-            self.calib["on"] = not self.calib.get("on")
+
+    def set_hud_visible(self, on: bool) -> None:
+        self.hud_visible = on
+        self.hud["visible"] = on
+        save_json(HUD_FILE, self.hud)
+
+    # --- the full menu (D-pad up twice): the car is parked while it's open
+    def lock_name(self) -> str:
+        return "full" if self.lock_pan and self.lock_tilt else "left-right" if self.lock_pan else \
+            "tilt" if self.lock_tilt else "off"
+
+    def menu_items(self) -> list[dict]:
+        has = "pan" in self.calib
+        return [
+            {"key": "centre", "label": "Head to centre", "value": "",
+             "desc": "Points the head at its centre. While driving, Triangle (car pad: Y) does the same."},
+            {"key": "calib", "label": "Head centre calibration", "value": "press L1 + R1",
+             "desc": "Sets where \"straight ahead and level\" is, if the head is mounted a little crooked. "
+                     "Select this, then press L1 and R1 together to start. You then aim the head with L2 / R2 and "
+                     "the right stick, and save with Cross. Square goes back to the servo's own centre, Circle "
+                     "cancels."},
+            {"key": "calib_on", "label": "Use the calibrated centre", "value": ("on" if self.calib.get("on") else "off")
+             if has else "not set yet",
+             "desc": "On: Triangle and the guide lines use the centre you set in calibration. Off: the servo's own "
+                     "centre. D-pad left / right changes it." + ("" if has else " Set a centre first.")},
+            {"key": "lock", "label": "Head lock", "value": self.lock_name(),
+             "desc": "Off: the head moves with L2 / R2 and the right stick. Left-right: only tilting works. Full: "
+                     "the head stays put. D-pad left / right changes it. Shortcuts while driving: L3 locks the "
+                     "whole head, D-pad down locks left-right."},
+            {"key": "hud", "label": "HUD", "value": "shown" if self.hud_visible else "hidden",
+             "desc": "The overlay on the TV: battery, status, guide lines. Circle shows / hides it while driving; "
+                     "the line at the bottom of the screen always says how to get it back."},
+            {"key": "hudsetup", "label": "Line up the guide lines", "value": "",
+             "desc": "Opens guide-line setup: tape on the floor, then move the yellow lines onto it with the left "
+                     "stick. Cross to start; D-pad left finishes it."},
+            {"key": "guide", "label": "Guide style", "value": "your lines" if self.hud_page() == "lines" else "measured",
+             "desc": "Your lines: placed by hand over tape (recommended). Measured: worked out from the car's "
+                     "measurements and the head's angle. D-pad left / right changes it."},
+            {"key": "controls", "label": "All controls", "value": "",
+             "desc": "A full-screen list of every button, for both pads."},
+        ]
+
+    def menu_key(self, src: Source, code: int) -> None:
+        items = self.menu_items()
+        if self.menu_page == "controls":         # the full-screen controls page: any of these goes back
+            if code in (BTN_B, BTN_A, HAT_LEFT):
+                self.menu_page = None
+            return
+        if code == BTN_B:                        # Circle: close the menu
+            self.menu, self.combo_wait = None, False
+            return
+        if code in (HAT_UP, HAT_DOWN):
+            self.menu_sel = (self.menu_sel + (1 if code == HAT_DOWN else -1)) % len(items)
+            self.combo_wait = False
+            return
+        key = items[self.menu_sel]["key"]
+        if code in (HAT_LEFT, HAT_RIGHT):
+            step = 1 if code == HAT_RIGHT else -1
+            if key == "calib_on" and "pan" in self.calib:
+                self.calib["on"] = not self.calib.get("on")
+                save_calib(self.calib)
+            elif key == "lock":
+                order = ["off", "left-right", "full"]
+                nxt = order[(order.index(self.lock_name()) + step) % 3 if self.lock_name() in order else 0]
+                self.lock_pan, self.lock_tilt = nxt != "off", nxt == "full"
+            elif key == "hud":
+                self.set_hud_visible(not self.hud_visible)
+            elif key == "guide":
+                self.hud["guide"] = "measured" if self.hud_page() == "lines" else "lines"
+                save_json(HUD_FILE, self.hud)
+            return
+        if key == "calib" and code in (BTN_LB, BTN_RB):
+            other = BTN_RB if code == BTN_LB else BTN_LB
+            if any(other in s.held for s in (self.local, self.remote) if s):
+                self.start_calib()               # L1 + R1 together
+            return
+        if code != BTN_A:                        # Cross selects
+            return
+        if key == "centre":
+            self.centre_camera()
+        elif key == "calib":
+            self.combo_wait = True               # the panel asks for L1 + R1
+        elif key in ("calib_on", "hud", "guide"):
+            self.menu_key(src, HAT_RIGHT)
+        elif key == "lock":
+            self.menu_key(src, HAT_RIGHT)
+        elif key == "hudsetup":
+            self.menu = None
+            self.start_setup()
+        elif key == "controls":
+            self.menu_page = "controls"
+
+    def start_setup(self) -> None:
+        self.hud_setup = True
+        self.parked = True
+        self.pre_setup_locks = (self.lock_pan, self.lock_tilt)
+        self.centre_camera()
+        self.lock_pan = self.lock_tilt = True
+        self.hud_sel = 0
+        self.hud_rep = None
+        log("HUD setup on")
+
+    def setup_key(self, code: int) -> None:
+        if code == HAT_LEFT:                     # D-pad left: finish
+            self.hud_setup = False
+            self.lock_pan, self.lock_tilt = self.pre_setup_locks
+            self.hud_rep = None
+            log("HUD setup off")
+            return
+        n = len(HUD_HANDLES) if self.hud_page() == "lines" else len(HUD_ITEMS)
+        if code in (HAT_UP, HAT_DOWN):
+            self.hud_sel = (self.hud_sel + (1 if code == HAT_DOWN else -1)) % n
+        elif code == BTN_START:                  # Options / Start: your lines <-> measured
+            self.hud["guide"] = "measured" if self.hud_page() == "lines" else "lines"
+            self.hud_sel = 0
+            save_json(HUD_FILE, self.hud)
+        elif code in (BTN_LB, BTN_RB) and self.hud_page() == "measured":
+            self.hud_adjust(1 if code == BTN_RB else -1)
+            self.hud_rep = (code, time.monotonic() + 0.5)
+
+    # --- head-centre calibration mode (from the full menu, L1 + R1 together)
+    def start_calib(self) -> None:
+        self.calib_mode = True
+        self.menu, self.combo_wait = None, False
+        self.parked = True
+        self.calib_prev = (dict(self.calib), self.pan, self.tilt, self.lock_pan, self.lock_tilt)
+        self.lock_pan = self.lock_tilt = False
+        log("head centre calibration: start")
+
+    def calib_key(self, code: int) -> None:
+        if code == BTN_A:                        # Cross: save where the head points now as its centre
+            self.calib_mode = False
+            self.lock_pan, self.lock_tilt = self.calib_prev[3], self.calib_prev[4]
+            self.set_centre()
+        elif code == BTN_X:                      # Square: back to the servo's own centre (calibration cleared)
+            self.calib = {}
             save_calib(self.calib)
-            log("head calibration", "on" if self.calib["on"] else "off")
+            self.centre_camera()
+            log("head centre calibration: cleared")
+        elif code == BTN_B:                      # Circle: cancel, put everything back
+            prev, self.pan, self.tilt, self.lock_pan, self.lock_tilt = self.calib_prev
+            self.calib = prev
+            save_calib(self.calib)
+            self.calib_mode = False
+            self.update_camera(force=True)
+            log("head centre calibration: cancelled")
 
     def driving_source(self) -> Source:
         srcs = [s for s in (self.local, self.remote) if s is not None]
@@ -513,9 +634,6 @@ class Driver:
         rx, ry = stick(a[ABS_RX]), stick(a[ABS_RY])
         look = trigger(a[ABS_RT]) - trigger(a[ABS_LT])     # triggers pan the head (right = R2)
         now = time.monotonic()
-        if self.y_down_at is not None and not self.y_done and now - self.y_down_at >= SET_CENTRE_HOLD_S:
-            self.y_done = True
-            self.set_centre()
         if self.beep_off_at and now >= self.beep_off_at:
             self.beep_off_at = 0.0
             if not self.horn:
@@ -538,7 +656,7 @@ class Driver:
             self.hud_adjust(1 if self.hud_rep[0] == BTN_RB else -1)
             self.hud_rep = (self.hud_rep[0], now + 0.12)
         self.poll_sensors(now)
-        if self.parked or self.hud_setup:
+        if self.parked or self.hud_setup or self.calib_mode or self.menu == "full":
             duties = (0, 0, 0, 0)
         else:
             fwd, strafe = drive_stick(a[ABS_LX], a[ABS_LY])
@@ -609,7 +727,10 @@ class Driver:
         cp, ct = self.centre()
         st = {"v": 1, "connected": self.sock is not None, "battery": self.battery, "dist": self.dist,
               "pan": round((self.pan - cp) * (1 if INVERT_PAN else -1), 1), "tilt": round(self.tilt - ct, 1),
-              "lock_pan": self.lock_pan, "lock_tilt": self.lock_tilt, "help": self.help,
+              "lock_pan": self.lock_pan, "lock_tilt": self.lock_tilt, "help": self.menu == "quick",
+              "menu": None if self.menu != "full" else {"sel": self.menu_sel, "page": self.menu_page,
+                                                         "combo_wait": self.combo_wait, "items": self.menu_items()},
+              "calib_mode": self.calib_mode,
               "calib": bool(self.calib.get("on") and "pan" in self.calib), "calib_set": "pan" in self.calib,
               "gear": self.gear + 1, "gears": len(GEARS), "parked": self.parked,
               "driver": self.driving_source().name if self.sock else None,
