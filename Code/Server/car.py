@@ -43,6 +43,11 @@ class Car:
         self.infrared = None
         self.adc = None
 
+    def sonic_cm(self):
+        """pi-tv-hub: the distance, or 300 (out of range) when the sensor gives no fresh reading."""
+        d = self.sonic.get_distance()
+        return 300.0 if d is None else d
+
     def run_motor_ultrasonic(self, distance):
         if (distance[0] < 30 and distance[1] < 30 and distance[2] <30) or distance[1] < 30 :
             self.motor.set_motor_model(-1450,-1450,-1450,-1450) 
@@ -71,11 +76,11 @@ class Car:
             self.car_record_time = time.time()
             self.servo.set_servo_pwm('0', self.car_sonic_servo_angle)
             if self.car_sonic_servo_angle == 30:
-                self.car_sonic_distance[0] = self.sonic.get_distance()
+                self.car_sonic_distance[0] = self.sonic_cm()
             elif self.car_sonic_servo_angle == 90:
-                self.car_sonic_distance[1] = self.sonic.get_distance()
+                self.car_sonic_distance[1] = self.sonic_cm()
             elif self.car_sonic_servo_angle == 150:
-                self.car_sonic_distance[2] = self.sonic.get_distance()
+                self.car_sonic_distance[2] = self.sonic_cm()
             #print("L:{}, M:{}, R:{}".format(self.car_sonic_distance[0], self.car_sonic_distance[1], self.car_sonic_distance[2]))
             self.run_motor_ultrasonic(self.car_sonic_distance)
             if self.car_sonic_servo_angle <= 30:

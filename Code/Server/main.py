@@ -128,6 +128,8 @@ class mywindow(QMainWindow, Ui_server_ui):
             self.send_sonic_data_time = time.time()
             if self.tcp_server.get_command_server_busy() == False:
                 distance = self.car.sonic.get_distance()
+                if distance is None:
+                    distance = -1          # pi-tv-hub: no fresh reading (the sensor isn't answering)
                 cmd = self.command.CMD_MODE + "#3#{:.2f}".format(distance) + "\n"
                 self.tcp_server.send_data_to_command_client(cmd)
                 #print(cmd)
@@ -208,10 +210,20 @@ class mywindow(QMainWindow, Ui_server_ui):
         if self.driving and self.watchdog_s and time.time() - self.last_drive > self.watchdog_s:
             self.safe_stop("no drive command for {:.0f} ms".format(self.watchdog_s * 1000))
 
-    def threading_cmd_receive(self):
+    def threading_safety(self):
+        """pi-tv-hub: the watchdog and the update check on their own thread, so a command that blocks (a sensor
+        read, a slow send) can never stop the car from being stopped."""
         while self.cmd_thread_is_running:
-            self.check_safety()
-            self.check_update()
+            try:
+                self.check_safety()
+                self.check_update()
+            except Exception as e:
+                print(f"Safety check: {e}")
+            time.sleep(0.02)
+
+    def threading_cmd_receive(self):
+        threading.Thread(target=self.threading_safety, daemon=True).start()
+        while self.cmd_thread_is_running:
             cmd_queue = self.tcp_server.read_data_from_command_server()
             if cmd_queue.qsize() > 0:
                 client_address, all_message = cmd_queue.get()
