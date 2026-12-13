@@ -70,6 +70,13 @@ EV_KEY, EV_ABS = 1, 3
 BTN_A, BTN_B, BTN_X, BTN_Y = 304, 305, 306, 307
 BTN_LB, BTN_RB, BTN_SELECT, BTN_START, BTN_L3, BTN_R3 = 308, 309, 310, 311, 312, 313
 ABS_LX, ABS_LY, ABS_LT, ABS_RX, ABS_RY, ABS_RT = 0, 1, 2, 3, 4, 5
+ABS_HAT_X, ABS_HAT_Y = 16, 17
+# The D-pad, passed on as virtual buttons (pressed / released as the hat moves).
+HAT_UP, HAT_DOWN, HAT_LEFT, HAT_RIGHT = 900, 901, 902, 903
+STATUS_PORT = 5011          # this program's state, sent to the hub for the Robot Car overlay
+CALIB_FILE = os.path.expanduser("~/.config/freenove/head.json")
+SET_CENTRE_HOLD_S = 2.5     # hold Y / Triangle this long: the head's position becomes its centre
+TAP_S = 1.0                 # a Y / Triangle press shorter than this re-centres the head
 STICK_MAX, TRIGGER_MAX = 65535, 1020
 
 EVENT = struct.Struct("llHHi")
@@ -203,6 +210,21 @@ class Source:
         self.axes = dict(CENTRE_AXES)
         self.held: set[int] = set()
         self.last_active = 0.0
+        self.hat = [0, 0]
+
+    def hat_axis(self, code: int, val: int, on_key) -> None:
+        """The D-pad as buttons: release the old direction, press the new one."""
+        i = 0 if code == ABS_HAT_X else 1
+        val = (val > 0) - (val < 0)
+        if val == self.hat[i]:
+            return
+        keys = (HAT_LEFT, HAT_RIGHT) if i == 0 else (HAT_UP, HAT_DOWN)
+        if self.hat[i]:
+            on_key(self, keys[self.hat[i] > 0], False)
+        self.hat[i] = val
+        if val:
+            self.last_active = time.monotonic()
+            on_key(self, keys[val > 0], True)
 
     def set_axis(self, code: int, val: int) -> None:
         if code in self.axes:
@@ -226,7 +248,9 @@ class LocalPad(Source):
             return False
         for i in range(0, len(data) - EVENT.size + 1, EVENT.size):
             _, _, typ, code, val = EVENT.unpack_from(data, i)
-            if typ == EV_ABS:
+            if typ == EV_ABS and code in (ABS_HAT_X, ABS_HAT_Y):
+                self.hat_axis(code, val, on_key)
+            elif typ == EV_ABS:
                 self.set_axis(code, val)
             elif typ == EV_KEY and val in (0, 1):
                 (self.held.add if val else self.held.discard)(code)
@@ -271,7 +295,10 @@ class RemotePad(Source):
                 continue
             self.last_seen = time.monotonic()
             for code, val in axes.items():
-                self.set_axis(code, val)
+                if code in (ABS_HAT_X, ABS_HAT_Y):
+                    self.hat_axis(code, val, on_key)
+                else:
+                    self.set_axis(code, val)
             self.apply_keys(keys, on_key)
 
     def apply_keys(self, keys: set[int], on_key) -> None:
@@ -285,8 +312,10 @@ class RemotePad(Source):
 
     def expire(self, on_key) -> None:
         """No packets lately: everything released, sticks centred."""
-        if not self.present() and (self.held or self.axes != CENTRE_AXES):
+        if not self.present() and (self.held or self.axes != CENTRE_AXES or any(self.hat)):
             self.axes = dict(CENTRE_AXES)
+            self.hat_axis(ABS_HAT_X, 0, on_key)
+            self.hat_axis(ABS_HAT_Y, 0, on_key)
             self.apply_keys(set(), on_key)
 
 
@@ -303,6 +332,21 @@ class Driver:
         self.factor = SERVER_SCALE * server_cap()
         self.last_present = 0.0
         self.next_find = 0.0
+        # Head: locks, the help overlay, and a "practical centre" set by holding Y / Triangle (saved on the car).
+        self.lock_pan = self.lock_tilt = False
+        self.help = False
+        self.calib = load_calib()
+        self.y_down_at: float | None = None
+        self.y_done = False
+        self.beep_off_at = 0.0
+        # Sensors (polled from the server) and the status sent to the hub.
+        self.battery: float | None = None
+        self.dist: float | None = None
+        self.rx = b""
+        self.next_power = self.next_sonic = self.next_status = 0.0
+        self.status_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.hub = os.environ.get("PAD_STATUS_TO") or next(
+            (ip for ip in sorted(REMOTE_FROM) if not ip.startswith("127.")), None)
         if self.factor < SERVER_SCALE:
             log("server speed cap in effect: x%.2f" % (self.factor / SERVER_SCALE))
 
@@ -331,9 +375,22 @@ class Driver:
             log("no pads: let go of the car")
 
     # --- camera
+    def centre(self) -> tuple[float, float]:
+        """The head's centre: the practical one set with a long Y / Triangle press, if calibration is on."""
+        if self.calib.get("on") and "pan" in self.calib:
+            return float(self.calib["pan"]), float(self.calib["tilt"])
+        return CAM_CENTRE
+
     def centre_camera(self) -> None:
-        self.pan, self.tilt = CAM_CENTRE
+        self.pan, self.tilt = self.centre()
         self.update_camera(force=True)
+
+    def set_centre(self) -> None:
+        self.calib = {"pan": int(round(self.pan)), "tilt": int(round(self.tilt)), "on": True}
+        save_calib(self.calib)
+        log("head centre set to pan %d, tilt %d" % (self.calib["pan"], self.calib["tilt"]))
+        self.send("CMD_BUZZER#1")                    # a short beep to confirm
+        self.beep_off_at = time.monotonic() + 0.15
 
     def update_camera(self, force: bool = False) -> None:
         p, t = int(round(self.pan)), int(round(self.tilt))
@@ -350,6 +407,14 @@ class Driver:
             (self.horn.add if down else self.horn.discard)(src.name)
             if bool(self.horn) != was:
                 self.send("CMD_BUZZER#%d" % (1 if self.horn else 0))
+        if code == BTN_Y:                       # tap: re-centre; hold SET_CENTRE_HOLD_S: set the centre (tick)
+            if down:
+                self.y_down_at, self.y_done = time.monotonic(), False
+            else:
+                if self.y_down_at is not None and not self.y_done and time.monotonic() - self.y_down_at < TAP_S:
+                    self.centre_camera()
+                self.y_down_at = None
+            return
         if not down:
             return
         if code == BTN_START and self.parked:
@@ -364,8 +429,21 @@ class Driver:
         elif code == BTN_LB:
             self.gear = max(0, self.gear - 1)
             log("gear", self.gear + 1)
-        elif code in (BTN_Y, BTN_R3):            # Y (Triangle on the hub's DS4) or R3: head straight ahead
+        elif code == BTN_R3:                     # R3: head straight ahead
             self.centre_camera()
+        elif code == BTN_L3:                     # L3: lock / unlock the whole head
+            locked = self.lock_pan and self.lock_tilt
+            self.lock_pan = self.lock_tilt = not locked
+            log("head", "unlocked" if locked else "locked")
+        elif code == HAT_DOWN:                   # D-pad down: lock / unlock left-right only
+            self.lock_pan = not self.lock_pan
+            log("head pan", "locked" if self.lock_pan else "unlocked")
+        elif code == HAT_UP:                     # D-pad up: the controls on the TV
+            self.help = not self.help
+        elif code == HAT_RIGHT and "pan" in self.calib:   # D-pad right: calibrated centre on / off
+            self.calib["on"] = not self.calib.get("on")
+            save_calib(self.calib)
+            log("head calibration", "on" if self.calib["on"] else "off")
 
     def driving_source(self) -> Source:
         srcs = [s for s in (self.local, self.remote) if s is not None]
@@ -375,9 +453,20 @@ class Driver:
         a = self.driving_source().axes
         rx, ry = stick(a[ABS_RX]), stick(a[ABS_RY])
         look = trigger(a[ABS_RT]) - trigger(a[ABS_LT])     # triggers pan the head (right = R2)
-        self.pan = max(PAN_RANGE[0], min(PAN_RANGE[1], self.pan + (look if INVERT_PAN else -look) * CAM_RATE * dt))
-        self.tilt = max(TILT_RANGE[0], min(TILT_RANGE[1], self.tilt + (ry if INVERT_TILT else -ry) * CAM_RATE * dt))
+        now = time.monotonic()
+        if self.y_down_at is not None and not self.y_done and now - self.y_down_at >= SET_CENTRE_HOLD_S:
+            self.y_done = True
+            self.set_centre()
+        if self.beep_off_at and now >= self.beep_off_at:
+            self.beep_off_at = 0.0
+            if not self.horn:
+                self.send("CMD_BUZZER#0")
+        if not self.lock_pan:
+            self.pan = max(PAN_RANGE[0], min(PAN_RANGE[1], self.pan + (look if INVERT_PAN else -look) * CAM_RATE * dt))
+        if not self.lock_tilt:
+            self.tilt = max(TILT_RANGE[0], min(TILT_RANGE[1], self.tilt + (ry if INVERT_TILT else -ry) * CAM_RATE * dt))
         self.update_camera()
+        self.poll_sensors(now)
         if self.parked:
             duties = (0, 0, 0, 0)
         else:
@@ -385,6 +474,46 @@ class Driver:
             turn = curve(rx)                                # right stick left / right turns the car
             duties = mix(fwd, strafe, turn, GEARS[self.gear], self.factor)
         self.send("CMD_MOTOR#%d#%d#%d#%d" % duties)
+
+    # --- sensors and the hub's overlay
+    def poll_sensors(self, now: float) -> None:
+        if now >= self.next_power:
+            self.next_power = now + 5.0
+            self.send("CMD_POWER")
+        if now >= self.next_sonic:
+            self.next_sonic = now + 0.55           # the server answers CMD_SONIC at most every 0.5 s
+            self.send("CMD_SONIC")
+        try:
+            self.rx += self.sock.recv(4096, socket.MSG_DONTWAIT)
+        except (BlockingIOError, InterruptedError):
+            pass
+        *lines, self.rx = self.rx.split(b"\n")
+        for line in lines:
+            parts = line.decode(errors="replace").strip().split("#")
+            try:
+                if parts[0] == "CMD_POWER":
+                    self.battery = float(parts[1])
+                elif parts[0] == "CMD_MODE" and len(parts) > 2 and parts[1] == "3":
+                    d = float(parts[2])
+                    self.dist = d if d > 0 else None
+            except (ValueError, IndexError):
+                pass
+
+    def send_status(self, now: float) -> None:
+        if not self.hub or now < self.next_status:
+            return
+        self.next_status = now + (0.2 if self.sock else 1.0)
+        cp, ct = self.centre()
+        st = {"v": 1, "connected": self.sock is not None, "battery": self.battery, "dist": self.dist,
+              "pan": round((self.pan - cp) * (1 if INVERT_PAN else -1), 1), "tilt": round(self.tilt - ct, 1),
+              "lock_pan": self.lock_pan, "lock_tilt": self.lock_tilt, "help": self.help,
+              "calib": bool(self.calib.get("on") and "pan" in self.calib), "calib_set": "pan" in self.calib,
+              "gear": self.gear + 1, "gears": len(GEARS), "parked": self.parked,
+              "driver": self.driving_source().name if self.sock else None}
+        try:
+            self.status_sock.sendto(json.dumps(st).encode(), (self.hub, STATUS_PORT))
+        except OSError:
+            pass
 
     # --- the loop
     def find_local(self) -> None:
@@ -435,9 +564,28 @@ class Driver:
                 time.sleep(1)
             if now - last >= 1.0 / RATE_HZ and self.sock is None:
                 last = now
+            self.send_status(now)
             if (self.parked or self.sock is None) and updated():
                 self.disconnect()
                 reload()
+
+
+def load_calib() -> dict:
+    try:
+        with open(CALIB_FILE) as f:
+            c = json.load(f)
+        return {"pan": int(c["pan"]), "tilt": int(c["tilt"]), "on": bool(c.get("on", True))} if "pan" in c else {}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def save_calib(c: dict) -> None:
+    try:
+        os.makedirs(os.path.dirname(CALIB_FILE), exist_ok=True)
+        with open(CALIB_FILE, "w") as f:
+            json.dump(c, f)
+    except OSError as e:
+        log("couldn't save the head centre:", e)
 
 
 def main() -> None:
