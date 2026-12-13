@@ -77,6 +77,15 @@ STATUS_PORT = 5011          # this program's state, sent to the hub for the Robo
 CALIB_FILE = os.path.expanduser("~/.config/freenove/head.json")
 SET_CENTRE_HOLD_S = 2.5     # hold Y / Triangle this long: the head's position becomes its centre
 TAP_S = 1.0                 # a Y / Triangle press shorter than this re-centres the head
+# HUD setup (the hub's Robot Car overlay): D-pad left enters / leaves it (parked only), D-pad up / down chooses, LB / RB
+# adjust (held: repeats). Saved on the car; the hub draws the guides from these.
+HUD_FILE = os.path.expanduser("~/.config/freenove/hud.json")
+HUD_ITEMS = [  # key, step, label (defaults come from the hub's config/robot.toml)
+    ("camera_height_cm", 0.5, "lens height"), ("width_cm", 0.5, "car width"),
+    ("camera_to_front_cm", 0.5, "lens to front"), ("top_cm", 0.5, "car top"),
+    ("lens_offset_cm", 0.5, "lens to pan axis"), ("tilt_trim_deg", 0.25, "tilt trim"),
+    ("pan_trim_deg", 0.25, "pan trim"), ("fov_scale", 0.01, "field of view"),
+]
 STICK_MAX, TRIGGER_MAX = 65535, 1020
 
 EVENT = struct.Struct("llHHi")
@@ -336,6 +345,9 @@ class Driver:
         self.lock_pan = self.lock_tilt = False
         self.help = False
         self.calib = load_calib()
+        self.hud = load_json(HUD_FILE)
+        self.hud_setup, self.hud_sel = False, 0
+        self.hud_rep = None                     # (key code, next repeat time) while LB / RB is held in setup
         self.y_down_at: float | None = None
         self.y_done = False
         self.beep_off_at = 0.0
@@ -415,8 +427,27 @@ class Driver:
                     self.centre_camera()
                 self.y_down_at = None
             return
+        if code in (BTN_LB, BTN_RB) and not down and self.hud_rep and self.hud_rep[0] == code:
+            self.hud_rep = None
         if not down:
             return
+        if code == HAT_LEFT:                     # D-pad left: HUD setup on / off (parks the car)
+            self.hud_setup = not self.hud_setup
+            if self.hud_setup:
+                self.parked, self.help = True, False
+            self.hud_rep = None
+            log("HUD setup", "on" if self.hud_setup else "off")
+            return
+        if self.hud_setup:                       # in setup the D-pad and LB / RB adjust the HUD
+            if code in (HAT_UP, HAT_DOWN):
+                self.hud_sel = (self.hud_sel + (1 if code == HAT_DOWN else -1)) % len(HUD_ITEMS)
+                return
+            if code in (BTN_LB, BTN_RB):
+                self.hud_adjust(1 if code == BTN_RB else -1)
+                self.hud_rep = (code, time.monotonic() + 0.5)
+                return
+            if code == BTN_START:
+                return                           # stay parked while setting up
         if code == BTN_START and self.parked:
             self.parked = False
             log("driving (%s), gear %d" % (src.name, self.gear + 1))
@@ -466,6 +497,9 @@ class Driver:
         if not self.lock_tilt:
             self.tilt = max(TILT_RANGE[0], min(TILT_RANGE[1], self.tilt + (ry if INVERT_TILT else -ry) * CAM_RATE * dt))
         self.update_camera()
+        if self.hud_rep and now >= self.hud_rep[1]:
+            self.hud_adjust(1 if self.hud_rep[0] == BTN_RB else -1)
+            self.hud_rep = (self.hud_rep[0], now + 0.12)
         self.poll_sensors(now)
         if self.parked:
             duties = (0, 0, 0, 0)
@@ -474,6 +508,19 @@ class Driver:
             turn = curve(rx)                                # right stick left / right turns the car
             duties = mix(fwd, strafe, turn, GEARS[self.gear], self.factor)
         self.send("CMD_MOTOR#%d#%d#%d#%d" % duties)
+
+    # --- HUD setup
+    def hud_adjust(self, direction: int) -> None:
+        key, step, _ = HUD_ITEMS[self.hud_sel]
+        # A value not set yet starts from the hub's default: the hub sends it back in the status it shows, so here
+        # an unset value is adjusted as an offset the hub adds ("delta"), which avoids needing the defaults here.
+        cur = self.hud.get(key)
+        if cur is None:
+            self.hud.setdefault("delta", {})
+            self.hud["delta"][key] = round(self.hud["delta"].get(key, 0.0) + direction * step, 4)
+        else:
+            self.hud[key] = round(cur + direction * step, 4)
+        save_json(HUD_FILE, self.hud)
 
     # --- sensors and the hub's overlay
     def poll_sensors(self, now: float) -> None:
@@ -509,7 +556,9 @@ class Driver:
               "lock_pan": self.lock_pan, "lock_tilt": self.lock_tilt, "help": self.help,
               "calib": bool(self.calib.get("on") and "pan" in self.calib), "calib_set": "pan" in self.calib,
               "gear": self.gear + 1, "gears": len(GEARS), "parked": self.parked,
-              "driver": self.driving_source().name if self.sock else None}
+              "driver": self.driving_source().name if self.sock else None,
+              "hud": {"setup": self.hud_setup, "sel": HUD_ITEMS[self.hud_sel][0], "items": [[k, l] for k, _, l in HUD_ITEMS],
+                      "delta": self.hud.get("delta", {})}}
         try:
             self.status_sock.sendto(json.dumps(st).encode(), (self.hub, STATUS_PORT))
         except OSError:
@@ -568,6 +617,24 @@ class Driver:
             if (self.parked or self.sock is None) and updated():
                 self.disconnect()
                 reload()
+
+
+def load_json(path: str) -> dict:
+    try:
+        with open(path) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_json(path: str, d: dict) -> None:
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(d, f)
+    except OSError as e:
+        log("couldn't save", path, e)
 
 
 def load_calib() -> dict:
