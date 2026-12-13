@@ -1,3 +1,4 @@
 # Per-car settings (written by the setup step) and Python caches
 Code/Server/params.json
 __pycache__/
+Code/Server/stream_size.txt

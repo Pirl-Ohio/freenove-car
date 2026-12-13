@@ -1,6 +1,7 @@
 import time
 from picamera2 import Picamera2, Preview
-from picamera2.encoders import H264Encoder, JpegEncoder
+import os
+from picamera2.encoders import H264Encoder, JpegEncoder, MJPEGEncoder
 from picamera2.outputs import FileOutput
 from libcamera import Transform
 from threading import Condition
@@ -18,6 +19,22 @@ class StreamingOutput(io.BufferedIOBase):
             self.frame = buf             # Update the frame buffer with new data
             self.condition.notify_all()  # Notify all waiting threads that new data is available
         return len(buf)
+
+SIZE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stream_size.txt")
+
+
+def size_override():
+    """pi-tv-hub: a size in stream_size.txt next to this file ("1280x720"), read each time a stream starts, so it
+    can be changed without restarting the server. None if absent or unreadable."""
+    try:
+        with open(SIZE_FILE) as f:
+            w, h = (int(v) for v in f.read().strip().lower().split("x"))
+        if 160 <= w <= 1920 and 120 <= h <= 1080:
+            return (w, h)
+    except (OSError, ValueError):
+        pass
+    return None
+
 
 class Camera:
     def __init__(self, preview_size: tuple = (640, 480), hflip: bool = False, vflip: bool = False, stream_size: tuple = (400, 300)):
@@ -53,13 +70,27 @@ class Camera:
             if self.camera.started:
                 self.camera.stop()                         # Stop the camera if it is currently running
             
+            size = size_override()
+            if size and size != self.stream_size:        # pi-tv-hub: stream_size.txt changes the size per viewer
+                self.stream_size = size
+                self.stream_config = self.camera.create_video_configuration(main={"size": size}, transform=self.transform)
+                print(f"Stream size: {size[0]}x{size[1]}")
             self.camera.configure(self.stream_config)      # Configure the camera with the video stream settings
             if filename:
                 encoder = H264Encoder()                    # Use H264 encoder for video recording
                 output = FileOutput(filename)              # Set the output file for the recorded video
             else:
-                encoder = JpegEncoder()                    # Use Jpeg encoder for streaming
                 output = FileOutput(self.streaming_output) # Set the streaming output object
+                # pi-tv-hub: the Pi's hardware JPEG encoder (MJPEGEncoder), so HD streams at 30 fps without loading
+                # the CPU; the software JpegEncoder if it fails or FREENOVE_JPEG=sw.
+                if os.environ.get("FREENOVE_JPEG", "hw") != "sw":
+                    try:
+                        self.camera.start_recording(MJPEGEncoder(), output)
+                        self.streaming = True
+                        return
+                    except Exception as e:
+                        print(f"Hardware JPEG encoder failed ({e}); using the software one")
+                encoder = JpegEncoder()                    # Use Jpeg encoder for streaming
             self.camera.start_recording(encoder, output)   # Start recording or streaming
             self.streaming = True                          # Set the streaming flag to True
 

@@ -1,5 +1,6 @@
 import socket
 import select
+import time
 import threading
 import fcntl
 import struct
@@ -63,6 +64,8 @@ class TCPServer:
                     self.stop_event.set()
                     break
                 else:
+                    if s not in self.client_sockets:
+                        continue   # pi-tv-hub: already removed (e.g. by a failed send on another thread)
                     try:
                         # Receive data from the client
                         data = s.recv(1024)
@@ -84,6 +87,8 @@ class TCPServer:
                             print(f"Unexpected error: {e}")
             for s in exceptional:
                 # Handle exceptional conditions
+                if s not in self.client_sockets:
+                    continue
                 client_address = self.client_sockets[s]
                 print(client_address, "disconnected")
                 self.remove_client(s)
@@ -93,6 +98,21 @@ class TCPServer:
         # Send a byte to the stop pipe to signal the server to stop
         self.stop_pipe_w.send(b'\x00')
 
+    @staticmethod
+    def send_blocking(sock, data, timeout=3.0):
+        """pi-tv-hub: sendall for these non-blocking sockets. A big frame (HD video) doesn't fit the send buffer in
+        one go, and sendall then fails with EAGAIN; wait for room instead, and give up only after `timeout`."""
+        view = memoryview(data)
+        end = time.time() + timeout
+        while view:
+            try:
+                view = view[sock.send(view):]
+            except BlockingIOError:
+                left = end - time.time()
+                if left <= 0:
+                    raise socket.timeout("send timed out")
+                select.select([], [sock], [], left)
+
     def send_to_all_client(self, message):
         # Send a message to all connected clients
         for client_socket in list(self.client_sockets.keys()):
@@ -101,21 +121,21 @@ class TCPServer:
                     encoded_message = message.encode('utf-8')
                 else:
                     encoded_message = message
-                client_socket.sendall(encoded_message)
+                self.send_blocking(client_socket, encoded_message)
             except socket.error as e:
-                print(f"Error sending data to {self.client_sockets[client_socket]}: {e}")
+                print(f"Error sending data to {self.client_sockets.get(client_socket)}: {e}")
                 self.remove_client(client_socket)
 
     def send_to_client(self, client_address, message):
         # Send a message to a specific client
-        for client_socket, addr in self.client_sockets.items():
+        for client_socket, addr in list(self.client_sockets.items()):
             if addr == client_address:
                 try:
                     if isinstance(message, str):
                         encoded_message = message.encode('utf-8')
                     else:
                         encoded_message = message
-                    client_socket.sendall(encoded_message)
+                    self.send_blocking(client_socket, encoded_message)
                 except socket.error as e:
                     print(f"Error sending data to {client_address}: {e}")
                     self.remove_client(client_socket)

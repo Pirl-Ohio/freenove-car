@@ -1,5 +1,6 @@
 import sys
 import argparse
+import os
 import struct
 import time
 import signal
@@ -18,6 +19,29 @@ from car import Car
 from buzzer import Buzzer
 from Thread import stop_thread
 from threading import Thread
+
+SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def code_mtimes():
+    """pi-tv-hub: the server's own .py files' modification times (see check_update)."""
+    out = {}
+    for name in os.listdir(SERVER_DIR):
+        if name.endswith(".py"):
+            try:
+                out[name] = os.path.getmtime(os.path.join(SERVER_DIR, name))
+            except OSError:
+                pass
+    return out
+
+
+def stream_size():
+    """The video stream's size: FREENOVE_STREAM_SIZE=WxH (e.g. 1280x720) in the service, else Freenove's 400x300."""
+    try:
+        w, h = (int(v) for v in os.environ.get("FREENOVE_STREAM_SIZE", "400x300").lower().split("x"))
+        return (w, h)
+    except ValueError:
+        return (400, 300)
 
 class mywindow(QMainWindow, Ui_server_ui):
     def __init__(self):
@@ -43,7 +67,7 @@ class mywindow(QMainWindow, Ui_server_ui):
         self.led = Led()
         self.car = Car()
         self.buzzer = Buzzer()
-        self.camera = Camera(stream_size=(400, 300))
+        self.camera = Camera(stream_size=stream_size())
         self.queue_cmd = multiprocessing.Queue()
         self.cmd_parse = Message_Parse()
         self.queue_led = multiprocessing.Queue()
@@ -67,6 +91,8 @@ class mywindow(QMainWindow, Ui_server_ui):
         self.last_drive = 0.0
         self.driving = False
         self.client_was_connected = False
+        self.code_at_start = code_mtimes()
+        self.next_code_check = time.time() + 10
         self.send_sonic_data_time = time.time()
         self.send_light_data_time = time.time()
         self.send_line_data_time = time.time()
@@ -157,6 +183,22 @@ class mywindow(QMainWindow, Ui_server_ui):
         except Exception as e:
             print(e)
 
+    def check_update(self):
+        """pi-tv-hub: when the server's code changes on disk and nobody is connected, exit so systemd restarts it
+        with the new code (Restart=on-failure; the whole service, LED process included, is stopped and started)."""
+        if time.time() < self.next_code_check:
+            return
+        self.next_code_check = time.time() + 5
+        if self.tcp_server.is_command_server_connected() or self.tcp_server.is_video_server_connected():
+            return
+        if code_mtimes() != self.code_at_start:
+            print("New server code on disk and no clients: exiting so systemd restarts it")
+            try:
+                self.car.motor.set_motor_model(0, 0, 0, 0)
+            except Exception:
+                pass
+            os._exit(75)
+
     def check_safety(self):
         connected = self.tcp_server.is_command_server_connected()
         if self.client_was_connected and not connected:
@@ -169,6 +211,7 @@ class mywindow(QMainWindow, Ui_server_ui):
     def threading_cmd_receive(self):
         while self.cmd_thread_is_running:
             self.check_safety()
+            self.check_update()
             cmd_queue = self.tcp_server.read_data_from_command_server()
             if cmd_queue.qsize() > 0:
                 client_address, all_message = cmd_queue.get()
