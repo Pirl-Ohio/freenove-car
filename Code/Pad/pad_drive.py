@@ -80,6 +80,12 @@ TAP_S = 1.0                 # a Y / Triangle press shorter than this re-centres 
 # HUD setup (the hub's Robot Car overlay): D-pad left enters / leaves it (parked only), D-pad up / down chooses, LB / RB
 # adjust (held: repeats). Saved on the car; the hub draws the guides from these.
 HUD_FILE = os.path.expanduser("~/.config/freenove/hud.json")
+# "Your lines": guide lines placed by hand on the screen over tape on the floor (positions 0..1 across / down the
+# picture, with the head centred). The left stick moves the selected handle.
+HUD_HANDLES = [("lf", "left line, far end"), ("ln", "left line, near end"), ("rf", "right line, far end"),
+               ("rn", "right line, near end"), ("clear", "clearance line")]
+HUD_LINES_DEFAULT = {"ln": [0.30, 0.95], "lf": [0.42, 0.62], "rn": [0.70, 0.95], "rf": [0.58, 0.62], "clear": 0.45}
+HANDLE_SPEED = 0.25         # screen widths per second at full stick
 HUD_ITEMS = [  # key, step, label (defaults come from the hub's config/robot.toml)
     ("camera_height_cm", 0.5, "lens height"), ("width_cm", 0.5, "car width"),
     ("camera_to_front_cm", 0.5, "lens to front"), ("top_cm", 0.5, "car top"),
@@ -347,6 +353,7 @@ class Driver:
         self.calib = load_calib()
         self.hud = load_json(HUD_FILE)
         self.hud_setup, self.hud_sel = False, 0
+        self.pre_setup_locks = (False, False)
         self.hud_rep = None                     # (key code, next repeat time) while LB / RB is held in setup
         self.y_down_at: float | None = None
         self.y_done = False
@@ -431,23 +438,35 @@ class Driver:
             self.hud_rep = None
         if not down:
             return
-        if code == HAT_LEFT:                     # D-pad left: HUD setup on / off (parks the car)
+        if code == HAT_LEFT:                     # D-pad left: HUD setup on / off (parks the car, holds the head)
             self.hud_setup = not self.hud_setup
             if self.hud_setup:
                 self.parked, self.help = True, False
+                self.pre_setup_locks = (self.lock_pan, self.lock_tilt)
+                self.centre_camera()
+                self.lock_pan = self.lock_tilt = True
+                self.hud_sel = 0
+            else:
+                self.lock_pan, self.lock_tilt = self.pre_setup_locks
             self.hud_rep = None
             log("HUD setup", "on" if self.hud_setup else "off")
             return
-        if self.hud_setup:                       # in setup the D-pad and LB / RB adjust the HUD
+        if self.hud_setup:                       # in setup the D-pad, the left stick and LB / RB adjust the HUD
+            n = len(HUD_HANDLES) if self.hud_page() == "lines" else len(HUD_ITEMS)
             if code in (HAT_UP, HAT_DOWN):
-                self.hud_sel = (self.hud_sel + (1 if code == HAT_DOWN else -1)) % len(HUD_ITEMS)
+                self.hud_sel = (self.hud_sel + (1 if code == HAT_DOWN else -1)) % n
                 return
-            if code in (BTN_LB, BTN_RB):
+            if code == BTN_START:                # Options / Start: your lines <-> measured
+                self.hud["guide"] = "measured" if self.hud_page() == "lines" else "lines"
+                self.hud_sel = 0
+                save_json(HUD_FILE, self.hud)
+                return
+            if code in (BTN_LB, BTN_RB) and self.hud_page() == "measured":
                 self.hud_adjust(1 if code == BTN_RB else -1)
                 self.hud_rep = (code, time.monotonic() + 0.5)
                 return
-            if code == BTN_START:
-                return                           # stay parked while setting up
+            if code in (BTN_LB, BTN_RB, BTN_Y, BTN_R3, BTN_L3, HAT_DOWN):
+                return                           # no gear / head changes while setting up
         if code == BTN_START and self.parked:
             self.parked = False
             log("driving (%s), gear %d" % (src.name, self.gear + 1))
@@ -497,11 +516,20 @@ class Driver:
         if not self.lock_tilt:
             self.tilt = max(TILT_RANGE[0], min(TILT_RANGE[1], self.tilt + (ry if INVERT_TILT else -ry) * CAM_RATE * dt))
         self.update_camera()
+        if self.hud_setup and self.hud_page() == "lines":
+            hx, hy = stick(a[ABS_LX]), stick(a[ABS_LY])
+            if hx or hy:                         # the left stick moves the selected handle (curved: fine when light)
+                k = HANDLE_SPEED * dt
+                self.move_handle(curve(hx) * k * 3 if abs(hx) > 0.9 else hx * abs(hx) * k,
+                                 curve(hy) * k * 3 if abs(hy) > 0.9 else hy * abs(hy) * k)
+            elif getattr(self, "hud_dirty", False):
+                self.hud_dirty = False
+                save_json(HUD_FILE, self.hud)    # saved when the stick is let go
         if self.hud_rep and now >= self.hud_rep[1]:
             self.hud_adjust(1 if self.hud_rep[0] == BTN_RB else -1)
             self.hud_rep = (self.hud_rep[0], now + 0.12)
         self.poll_sensors(now)
-        if self.parked:
+        if self.parked or self.hud_setup:
             duties = (0, 0, 0, 0)
         else:
             fwd, strafe = drive_stick(a[ABS_LX], a[ABS_LY])
@@ -510,6 +538,25 @@ class Driver:
         self.send("CMD_MOTOR#%d#%d#%d#%d" % duties)
 
     # --- HUD setup
+    def hud_page(self) -> str:
+        return self.hud.get("guide", "lines")
+
+    def hud_lines(self) -> dict:
+        lines = {k: (list(v) if isinstance(v, list) else v) for k, v in HUD_LINES_DEFAULT.items()}
+        lines.update(self.hud.get("lines", {}))
+        return lines
+
+    def move_handle(self, dx: float, dy: float) -> None:
+        key = HUD_HANDLES[self.hud_sel][0]
+        lines = self.hud_lines()
+        if key == "clear":
+            lines["clear"] = round(min(1.0, max(0.0, lines["clear"] + dy)), 4)
+        else:
+            x, y = lines[key]
+            lines[key] = [round(min(1.0, max(0.0, x + dx)), 4), round(min(1.0, max(0.0, y + dy)), 4)]
+        self.hud["lines"] = lines
+        self.hud_dirty = True
+
     def hud_adjust(self, direction: int) -> None:
         key, step, _ = HUD_ITEMS[self.hud_sel]
         # A value not set yet starts from the hub's default: the hub sends it back in the status it shows, so here
@@ -557,8 +604,11 @@ class Driver:
               "calib": bool(self.calib.get("on") and "pan" in self.calib), "calib_set": "pan" in self.calib,
               "gear": self.gear + 1, "gears": len(GEARS), "parked": self.parked,
               "driver": self.driving_source().name if self.sock else None,
-              "hud": {"setup": self.hud_setup, "sel": HUD_ITEMS[self.hud_sel][0], "items": [[k, l] for k, _, l in HUD_ITEMS],
-                      "delta": self.hud.get("delta", {})}}
+              "hud": {"setup": self.hud_setup, "guide": self.hud_page(),
+                      "sel": (HUD_HANDLES if self.hud_page() == "lines" else HUD_ITEMS)[
+                          min(self.hud_sel, (len(HUD_HANDLES) if self.hud_page() == "lines" else len(HUD_ITEMS)) - 1)][0],
+                      "items": [[k, l] for k, _, l in HUD_ITEMS], "handles": [list(h) for h in HUD_HANDLES],
+                      "lines": self.hud_lines(), "delta": self.hud.get("delta", {})}}
         try:
             self.status_sock.sendto(json.dumps(st).encode(), (self.hub, STATUS_PORT))
         except OSError:
