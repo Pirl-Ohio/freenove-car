@@ -361,6 +361,7 @@ class Driver:
         self.power = {"low_min": 5, "off_min": 60}
         self.power.update(load_json(POWER_FILE))
         self.low_power, self.off_sent = False, False
+        self.turning = False
         self.last_input = time.monotonic()
         self.hud_visible = load_json(HUD_FILE).get("visible", True)
         self.calib = load_calib()
@@ -729,12 +730,19 @@ class Driver:
             self.hud_adjust(1 if self.hud_rep[0] == BTN_RB else -1)
             self.hud_rep = (self.hud_rep[0], now + 0.12)
         self.poll_sensors(now)
+        turn = strafe = 0.0
         if self.parked or self.hud_setup or self.calib_mode or self.menu == "full" or self.low_power:
             duties = (0, 0, 0, 0)
         else:
             fwd, strafe = drive_stick(a[ABS_LX], a[ABS_LY])
             turn = curve(rx)                                # right stick left / right turns the car
             duties = mix(fwd, strafe, turn, GEARS[self.gear], self.factor)
+        # The hub's image stabilisation lets sideways motion through while the car turns or strafes (told at once).
+        turning = not (self.parked or self.hud_setup or self.calib_mode or self.menu == "full" or self.low_power) \
+            and (abs(turn) > 0.02 or abs(strafe) > 0.02)
+        if turning != self.turning:
+            self.turning = turning
+            self.next_status = 0.0
         self.send("CMD_MOTOR#%d#%d#%d#%d" % duties)
 
     # --- HUD setup
@@ -808,6 +816,7 @@ class Driver:
                         "low_min": self.power.get("low_min", 5), "off_min": self.power.get("off_min", 60)},
               "calib": bool(self.calib.get("on") and "pan" in self.calib), "calib_set": "pan" in self.calib,
               "gear": self.gear + 1, "gears": len(GEARS), "parked": self.parked, "stab": bool(self.hud.get("stab")),
+              "turning": self.turning,
               "driver": self.driving_source().name if self.sock else None,
               "hud": {"setup": self.hud_setup, "guide": self.hud_page(), "visible": self.hud_visible,
                       "sel": (HUD_HANDLES if self.hud_page() == "lines" else HUD_ITEMS)[
