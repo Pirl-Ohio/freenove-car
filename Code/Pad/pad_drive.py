@@ -719,10 +719,11 @@ class Driver:
         self.check_power(now, a)
         if self.hud_setup and self.hud_page() == "lines":
             hx, hy = stick(a[ABS_LX]), stick(a[ABS_LY])
-            if hx or hy:                         # the left stick moves the selected handle (curved: fine when light)
+            fx, fy = stick(a[ABS_RX]), stick(a[ABS_RY])   # the right stick: fine (about a tenth of the speed)
+            if hx or hy or fx or fy:             # the left stick moves the selected handle (curved: fine when light)
                 k = HANDLE_SPEED * dt
-                self.move_handle(curve(hx) * k * 3 if abs(hx) > 0.9 else hx * abs(hx) * k,
-                                 curve(hy) * k * 3 if abs(hy) > 0.9 else hy * abs(hy) * k)
+                self.move_handle((curve(hx) * k * 3 if abs(hx) > 0.9 else hx * abs(hx) * k) + fx * k * 0.08,
+                                 (curve(hy) * k * 3 if abs(hy) > 0.9 else hy * abs(hy) * k) + fy * k * 0.08)
             elif getattr(self, "hud_dirty", False):
                 self.hud_dirty = False
                 save_json(HUD_FILE, self.hud)    # saved when the stick is let go
